@@ -5,6 +5,10 @@ Live [Antigravity](https://antigravity.google/) (`agy`) quota in the Omarchy bar
 
 ![The quota card, showing weekly and 5-hour meters for the Gemini and Claude/GPT model groups](preview.png)
 
+In the bar it is one glyph and one number — percent, time to empty, or the countdown to the reset:
+
+<p align="center"><img src="docs/bar.png" alt="The meter in the Omarchy bar: a quota glyph and 41%" width="114"></p>
+
 ## What it shows
 
 One bar label with the meter you choose — Gemini's own, or the Claude/GPT group, weekly or 5-hour —
@@ -17,6 +21,9 @@ and a card with every limit window in the account:
   `holding` when the last day was flat — beside a sparkline of the last two days
 - a line naming the last refill it saw, and whether that refill moved the weekly deadline (a new
   week) or left it alone (a banked or holiday reset)
+- **the verdict**: `runs out 1h 53m before the reset`, in the urgent colour, when the measured pace
+  says the meter will not reach its own refill. Every other quota screen shows "how much is left" and
+  "when it refills" as two facts and leaves the subtraction to you; that subtraction is the point
 - the whole thing turns urgent below 20% remaining, which is where banked resets unlock
 - a footer says when the reading was taken, so a stale number is never mistaken for a fresh one
 
@@ -59,6 +66,8 @@ section, but any section works — the widget sizes itself to its label.
     `Lowest`, the tightest of that provider's windows). A middle-click overrides it.
   - `hideAbove` — a percentage, default 0. At or above it the label keeps only the glyph and drops
     the number, so a healthy day stays quiet. 0 always shows the number.
+  - `label` — `Percent` (default), `Time to empty`, or `Reset countdown`: what the bar's single
+    number means.
   - `refreshOnActivity` — default on. A `stat` of `agy`'s own history file every two minutes, and a
     real read only when it changed: the meter is current right after a session without polling
     `agy` any more often than your interval.
@@ -73,7 +82,15 @@ section, but any section works — the widget sizes itself to its label.
   ```
 
 - **On demand**, without the bar: `bin/agy-quota --text` prints the four windows, `--notify` sends
-  them as a desktop notification, `--json` prints the record the widget reads.
+  them as a desktop notification, `--json` prints the record the widget reads, `--doctor` checks
+  everything the meter needs (agy, sign-in, a live read, the history, the switch, the units, where it
+  sits on the bar), `--version` prints what you are running.
+- **Keybindings** for the same things the mouse does:
+
+  ```lua
+  o.bind("SUPER + ALT + W", "Antigravity window", "omarchy-shell lukexodus.agy-quota flipWindow")
+  o.bind("SUPER + ALT + P", "Antigravity account", "omarchy-shell lukexodus.agy-quota flipProvider")
+  ```
 
 #### Pace, and the refill history behind it
 
@@ -91,7 +108,8 @@ banked or holiday reset, the kind that otherwise only shows up as a surprise.
 ## Background watching (optional)
 
 `bin/agy-quota --watch` speaks only when something changed: a weekly meter refilled (a new week, a
-banked reset, a holiday reset), or a bucket fell under 20%. It keeps its own state, so it is silent
+banked reset, a holiday reset), a bucket fell under 20%, or a weekly window is paced to run out before
+it refills (once per window, not every ten minutes). It keeps its own state, so it is silent
 otherwise. Two unit files are in [`contrib/`](contrib/); copy them into `~/.config/systemd/user/`
 and enable the timer:
 
@@ -123,6 +141,9 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
   lock, and a reading younger than ten seconds is reused rather than probed again, so pollers cannot
   multiply into concurrent CLI starts and token refreshes. `--force` is the one way to insist on a
   fresh read, and it is what a right-click does.
+- **A queued read is not a failure.** Callers that arrive while another read is in flight wait up to
+  20 s for it and then share its answer; if they have to give up, the last real numbers stay valid
+  instead of dimming.
 - **No hung meter.** `agy` is wrapped in a 45 s `timeout`, and the widget has its own 70 s watchdog
   that frees the timer even if the wrapper is wedged. A reading that failed to refresh keeps its
   number but dims the label and names its age in the tooltip, instead of freezing silently.
@@ -139,9 +160,10 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
 python3 -m pytest tests -q
 ```
 
-30 tests over the parsing, the failure classification, the freshness window and the lock, the sample
+37 tests over the parsing, the failure classification, the freshness window and the lock, the sample
 history (throttling, jumps, pruning), the pace fit (drain, flat, restarted windows, too little data),
-refill classification, the watcher's transitions, the middle-click helper's toggle-and-seed, and the
+refill classification, the verdict's two directions, the watcher's transitions, the middle-click and
+provider helpers' toggle-and-seed, the doctor's output, and the
 widget's own contract: the bucket ids it builds are the ids `agy` sends, every string key it asks for
 exists, and the manifest's defaults match its schema. CI runs them on every push with
 `bash -n` and `py_compile` alongside.
@@ -158,8 +180,24 @@ systemctl --user disable --now agy-quota-watch.timer 2>/dev/null  # if you added
 
 MIT — see [LICENSE](LICENSE).
 
+## What it runs
+
+One command, and nothing else:
+
+```
+timeout 45 agy --log-file /dev/null usage --json
+```
+
+No credentials are read, stored, or sent anywhere; `agy` does its own auth and token refresh. No
+`systemctl` call, no service management, no writes outside `~/.cache/agy-quota` and
+`~/.local/state/agy-quota`. The optional watcher is a unit you copy yourself (see `contrib/`).
+
 ## Version history
 
+- **1.3.0** — the verdict (runs out before the reset, on the card, in `--text`, and as one watcher
+  ping), label modes, `--doctor` and `--version`, IPC flips for keybindings, urgency that follows the
+  meter on the bar, sparkline bars capped and right-anchored, and a queued read that no longer looks
+  like a failure.
 - **1.2.0** — `provider` (Gemini or Claude/GPT) and middle-click to switch the label's window, with
   the choice remembered per setting; the `Lowest` window now means "tightest of this provider".
 - **1.1.0** — drain rate and time to empty per meter, a two-day sparkline, refill provenance (new

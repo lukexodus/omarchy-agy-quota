@@ -28,5 +28,11 @@
   "pace.holding": "holding",
   "refill.new": "%1 refilled %2 — new window",
   "refill.kept": "%1 refilled %2 — deadline unchanged (banked reset)",
-  "pace.emptyNow": "empty"
+  "pace.emptyNow": "empty",
+  "verdict.short": "runs out %1 before the reset",
+  "verdict.spare": "lasts until reset, %1 spare",
+  "verdict.lasts": "lasts until reset",
+  "widget.week": "week",
+  "widget.fivehour": "5-hour",
+  "widget.tightest": "tightest window"
 }

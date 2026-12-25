@@ -349,8 +349,11 @@ def write_last(rec: dict) -> None:
 
 
 @contextlib.contextmanager
-def fetch_lock(wait_seconds: int = 60):
-  """One fetch at a time across every process that wants a reading."""
+def fetch_lock(wait_seconds: int = 20):
+  """One fetch at a time across every process that wants a reading.
+
+  The wait stays well inside the widget's 70s watchdog, so a caller that has to
+  queue behind another fetch still answers before the widget gives up on it."""
   handle = open(cache_dir() / "fetch.lock", "w")
   deadline = time.monotonic() + wait_seconds
   locked = False
@@ -394,6 +397,7 @@ def enrich(rec: dict) -> None:
         if not key:
           continue
         bucket["pace"] = pace_for(samples, key)
+        bucket["verdict"] = verdict_for(bucket, bucket["pace"])
         bucket["series"] = series_for(samples, key, now)
     rec["refill"] = refill
   except Exception:
@@ -420,6 +424,54 @@ def ago(ms: int) -> str:
   if minutes < 2880:
     return f"{minutes // 60}h ago"
   return f"{minutes // 1440}d ago"
+
+
+def reset_in_ms(iso: str):
+  """How long this window still has, in milliseconds."""
+  if not iso:
+    return None
+  try:
+    when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+  except Exception:
+    return None
+  return int((when - datetime.now(timezone.utc)).total_seconds() * 1000)
+
+
+def verdict_for(bucket: dict, pace):
+  """Whether this window's meter lasts until its own reset.
+
+  Every screen shows "how much is left" and "when it refills" as separate
+  facts and leaves the subtraction to you. This is the subtraction: at the
+  pace measured since the window began, will it reach the reset or not."""
+  remaining = bucket.get("remaining")
+  if not isinstance(remaining, (int, float)):
+    return None
+  if remaining <= 0:
+    return {"kind": "empty", "marginMs": 0}
+  if not isinstance(pace, dict) or pace.get("perHour") is None:
+    return None
+  to_reset = reset_in_ms(str(bucket.get("resetsAt") or ""))
+  if to_reset is None or to_reset <= 0:
+    return None
+  empty_in = pace.get("emptyInMs")
+  if empty_in is None:
+    # Nothing is draining: it lasts, and there is no margin to quote.
+    return {"kind": "lasts", "marginMs": None}
+  # Positive: the quota outlasts the window. Negative: it runs dry first.
+  margin = int(empty_in) - to_reset
+  return {"kind": "lasts" if margin >= 0 else "short", "marginMs": abs(margin)}
+
+
+def verdict_note(verdict) -> str:
+  if not isinstance(verdict, dict):
+    return ""
+  kind = verdict.get("kind")
+  margin = verdict.get("marginMs")
+  if kind == "short" and margin:
+    return f"runs out {span(margin)} before the reset"
+  if kind == "lasts" and margin:
+    return f"lasts until reset, {span(margin)} spare"
+  return ""
 
 
 def pace_note(pace) -> str:
@@ -458,11 +510,12 @@ def refill_note(refill) -> str:
 def current(force: bool = False) -> dict:
   with fetch_lock() as locked:
     if not locked:
-      # Another process is mid-fetch; its answer is about to land.
+      # Another process is mid-fetch; its answer is about to land. Waiting is
+      # not a failure, so the last real numbers stay valid rather than dimming.
       last = read_last()
       if isinstance(last, dict) and last.get("groups"):
         busy = dict(last)
-        busy.update({"ok": False, "reason": "busy", "error": "another read is still running", "hint": ""})
+        busy["reason"] = "busy"
         return busy
       return record(False, [], 0, "another read is still running", "busy")
     last = read_last()
@@ -521,6 +574,9 @@ def text(rec: dict) -> str:
       if note:
         line += f"   {note}"
       lines.append(line)
+      verdict = verdict_note(bucket.get("verdict"))
+      if verdict:
+        lines.append(f"{'':<34}  {verdict}")
   if not lines:
     lines.append(f"quota unavailable: {rec.get('error') or 'no answer'}")
   elif not rec.get("ok"):
@@ -589,7 +645,8 @@ def watch() -> int:
   state = read_watch()
   seen = state.get("buckets") if isinstance(state.get("buckets"), dict) else {}
   flagged = state.get("low") if isinstance(state.get("low"), dict) else {}
-  refilled, drained = [], []
+  warned = state.get("forecast") if isinstance(state.get("forecast"), dict) else {}
+  refilled, drained, doomed = [], [], []
   for group in rec["groups"]:
     for bucket in group["buckets"]:
       key = bucket.get("id") or ""
@@ -605,6 +662,14 @@ def watch() -> int:
         left = countdown(bucket.get("resetsAt") or "")
         refilled.append(f"{name} is back to {percent(now)}" + (f", {left} to go" if left else ""))
         flagged[key] = False
+        # A new window deserves a fresh warning if it is paced to run dry again.
+        warned[key] = False
+      # Once per window: the week is paced to run dry before it refills.
+      verdict = bucket.get("verdict")
+      short = isinstance(verdict, dict) and verdict.get("kind") == "short" and verdict.get("marginMs")
+      if key.endswith("-weekly") and short and now > 0 and was is not None and not warned.get(key):
+        doomed.append(f"{name} will run out {span(verdict['marginMs'])} before it resets, at this week's pace")
+        warned[key] = True
       if now < LOW_WATERMARK:
         if was is not None and was >= LOW_WATERMARK and not flagged.get(key):
           drained.append(f"{name} is down to {percent(now)}")
@@ -612,11 +677,13 @@ def watch() -> int:
       else:
         flagged[key] = False
       seen[key] = now
-  write_watch({"buckets": seen, "low": flagged})
-  for line in refilled + drained:
+  write_watch({"buckets": seen, "low": flagged, "forecast": warned})
+  for line in refilled + drained + doomed:
     print(line)
   if refilled:
     send("Antigravity quota refilled", "\n".join(refilled), "normal")
+  if doomed:
+    send("Antigravity quota: it will not last", "\n".join(doomed), "low")
   if drained:
     send(
       "Antigravity quota under 20%",
@@ -626,8 +693,100 @@ def watch() -> int:
   return 0
 
 
+def plugin_version() -> str:
+  try:
+    with open(Path(__file__).resolve().parent.parent / "manifest.json", encoding="utf-8") as handle:
+      return str(json.load(handle).get("version") or "unknown")
+  except Exception:
+    return "unknown"
+
+
+def bar_placement() -> str:
+  try:
+    with open(Path.home() / ".config" / "omarchy" / "shell.json", encoding="utf-8") as handle:
+      layout = ((json.load(handle) or {}).get("bar") or {}).get("layout") or {}
+  except Exception:
+    return "shell.json unreadable"
+  for section, items in layout.items():
+    if not isinstance(items, list):
+      continue
+    ids = [item if isinstance(item, str) else str((item or {}).get("id") or "") for item in items]
+    if "lukexodus.agy-quota" not in ids:
+      continue
+    at = ids.index("lukexodus.agy-quota")
+    entry = items[at] if isinstance(items[at], dict) else {}
+    chosen = ", ".join(f"{key}={value}" for key, value in entry.items() if key != "id") or "defaults"
+    return f"{section}, after {ids[at - 1] if at else 'nothing'}; {chosen}"
+  return "not on the bar"
+
+
+def state_note(name: str) -> str:
+  path = Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")) / "agy-quota" / name
+  if not path.exists():
+    return ""
+  try:
+    return path.read_text(encoding="utf-8").strip() or "set"
+  except Exception:
+    return "unreadable"
+
+
+def doctor() -> int:
+  """Check everything the meter needs, one line at a time."""
+  print(f"agy-quota      {plugin_version()}")
+  print(f"agy            {AGY} ({'found' if os.access(AGY, os.X_OK) else 'not executable'})")
+  config = Path.home() / ".gemini" / "antigravity-cli"
+  print(f"agy config     {config}{'' if config.is_dir() else '  (missing: agy has not run here?)'}")
+
+  started = time.monotonic()
+  rec = current(force=True)
+  elapsed = time.monotonic() - started
+  healthy = bool(rec.get("ok"))
+  if healthy:
+    count = sum(len(group.get("buckets") or []) for group in rec.get("groups") or [])
+    print(f"quota read     ok in {elapsed:.1f}s, {count} meters")
+    for group in rec.get("groups") or []:
+      for bucket in group.get("buckets") or []:
+        reset = countdown(bucket.get("resetsAt") or "") or "-"
+        note = pace_note(bucket.get("pace")) or "-"
+        name = f"{group.get('name', '')} {bucket.get('label', '')}".strip()
+        print(f"  {name:<22} {percent(bucket.get('remaining')):>5}  resets {reset:<9} {note}")
+        verdict = verdict_note(bucket.get("verdict"))
+        if verdict:
+          print(f"  {'':<22}         {verdict}")
+  else:
+    print(f"quota read     failed ({rec.get('reason') or 'unknown'}) in {elapsed:.1f}s: {rec.get('error')}")
+    hint = str(rec.get("hint") or "")
+    if hint:
+      print(f"               {hint}")
+
+  history = read_history()
+  samples = history.get("samples") or []
+  newest = samples[-1].get("t") if samples else None
+  age = f", newest {ago(now_ms() - newest)}" if isinstance(newest, (int, float)) else ""
+  print(f"history        {len(samples)} samples{age}  ({history_path()})")
+
+  paused = state_note("paused")
+  print(f"meter switch   {'off' if paused else 'on'}")
+  window = state_note("window.json")
+  provider = state_note("provider.json")
+  if window:
+    print(f"window pick    {window}")
+  if provider:
+    print(f"provider pick  {provider}")
+
+  timer = Path.home() / ".config" / "systemd" / "user" / "agy-quota-watch.timer"
+  print(f"watcher        {'unit found: ' + str(timer) if timer.exists() else 'not installed (optional; see contrib/)'}")
+  print(f"bar            {bar_placement()}")
+  return 0 if healthy else 1
+
+
 def main() -> int:
   args = set(sys.argv[1:])
+  if "--version" in args:
+    print(plugin_version())
+    return 0
+  if "--doctor" in args:
+    return doctor()
   if "--watch" in args:
     return watch()
   rec = current(force="--force" in args)

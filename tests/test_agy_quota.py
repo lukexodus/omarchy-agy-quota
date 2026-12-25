@@ -3,6 +3,8 @@
 Run with: python3 -m pytest tests
 """
 
+import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -132,6 +134,22 @@ def test_a_failed_read_keeps_the_last_numbers(quota, monkeypatch):
   assert rec["hint"]
 
 
+def test_a_queued_read_is_not_a_failure(quota, monkeypatch):
+  monkeypatch.setattr(quota, "fetch", lambda: payload())
+  good = quota.current()
+
+  @contextlib.contextmanager
+  def contended(wait_seconds=0):
+    yield False
+
+  monkeypatch.setattr(quota, "fetch_lock", contended)
+  queued = quota.current(force=True)
+  # Another reader is mid-fetch: the numbers stay valid, they just are not new.
+  assert queued["ok"] is True
+  assert queued["reason"] == "busy"
+  assert queued["groups"] == good["groups"]
+
+
 def test_a_first_read_that_fails_says_so(quota, monkeypatch):
   monkeypatch.setattr(quota, "fetch", lambda: (_ for _ in ()).throw(RuntimeError("nope")))
   rec = quota.current()
@@ -203,6 +221,39 @@ def test_pace_of_a_flat_meter_has_no_runway(quota):
   pace = quota.pace_for(flat, "gemini-weekly")
   assert pace["emptyInMs"] is None
   assert pace["perHour"] == 0
+
+
+def bucket(remaining=0.5, reset_in_hours=3.0):
+  when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=reset_in_hours)
+  return {"id": "gemini-weekly", "remaining": remaining, "resetsAt": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def test_verdict_says_whether_it_lasts_until_the_reset(quota):
+  # Three hours of window, five hours of quota: it lasts, with time spare.
+  safe = quota.verdict_for(bucket(0.5, 3), {"perHour": -0.1, "emptyInMs": 5 * HOUR})
+  assert safe["kind"] == "lasts"
+  assert safe["marginMs"] == pytest.approx(2 * HOUR, rel=0.02)
+  # Three hours of window, one hour of quota: it runs dry with two hours to go.
+  short = quota.verdict_for(bucket(0.5, 3), {"perHour": -0.5, "emptyInMs": HOUR})
+  assert short["kind"] == "short"
+  assert short["marginMs"] == pytest.approx(2 * HOUR, rel=0.02)
+
+
+def test_verdict_of_an_empty_or_unmeasured_meter(quota):
+  assert quota.verdict_for(bucket(0.0, 3), {"perHour": -0.1, "emptyInMs": HOUR})["kind"] == "empty"
+  assert quota.verdict_for(bucket(0.5, 3), None) is None
+  # A flat series: nothing is draining, so it lasts and quotes no margin.
+  flat = quota.verdict_for(bucket(0.5, 3), {"perHour": 0.0, "emptyInMs": None})
+  assert flat == {"kind": "lasts", "marginMs": None}
+  # A window that already reset cannot be projected.
+  assert quota.verdict_for(bucket(0.5, -1), {"perHour": -0.1, "emptyInMs": HOUR}) is None
+
+
+def test_verdict_note_words(quota):
+  assert quota.verdict_note({"kind": "short", "marginMs": 4 * HOUR}) == "runs out 4h 0m before the reset"
+  assert quota.verdict_note({"kind": "lasts", "marginMs": 2 * HOUR + 1800_000}) == "lasts until reset, 2h 30m spare"
+  assert quota.verdict_note({"kind": "lasts", "marginMs": None}) == ""
+  assert quota.verdict_note(None) == ""
 
 
 def test_pace_needs_the_bucket_to_be_there(quota):
@@ -279,6 +330,27 @@ def test_watch_is_quiet_until_something_happens(quota, monkeypatch):
   assert "refilled" in spoken[1][0]
 
 
+def test_watch_warns_once_when_the_week_will_not_last(quota, monkeypatch):
+  spoken = []
+  monkeypatch.setattr(quota, "send", lambda head, body, urgency="normal": spoken.append((head, body)))
+
+  def reading(margin):
+    rec = rec_at(quota, 1, weekly=0.5)
+    rec["groups"][0]["buckets"][0]["verdict"] = (
+      {"kind": "short", "marginMs": margin} if margin else {"kind": "lasts", "marginMs": 6 * HOUR})
+    return rec
+
+  readings = [reading(4 * HOUR), reading(4 * HOUR), reading(None), reading(4 * HOUR), reading(4 * HOUR)]
+  monkeypatch.setattr(quota, "current", lambda force=False: readings.pop(0))
+
+  assert quota.watch() == 0 and spoken == [], "the first run only learns"
+  assert quota.watch() == 0 and len(spoken) == 1
+  assert "will not last" in spoken[0][0]
+  assert "4h" in spoken[0][1]
+  assert quota.watch() == 0 and len(spoken) == 1, "a healthy pace clears the flag quietly"
+  assert quota.watch() == 0 and len(spoken) == 1, "still short: no repeat inside the same window"
+
+
 def test_watch_says_nothing_when_the_read_failed(quota, monkeypatch):
   spoken = []
   monkeypatch.setattr(quota, "send", lambda head, body, urgency="normal": spoken.append(head))
@@ -342,6 +414,27 @@ def test_window_helper_toggles_and_carries_its_seed(tmp_path):
   assert run("window", "toggle", "Weekly").stdout.strip() == "weekly"
   assert run("window", "toggle", "Weekly").stdout.strip() == "fivehour"
   assert run("window", "nonsense").returncode == 2
+
+
+def test_doctor_reports_even_when_agy_is_broken(tmp_path):
+  env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"),
+         "XDG_STATE_HOME": str(tmp_path / "state"), "AGY_QUOTA_BIN": "/bin/false"}
+  result = subprocess.run([sys.executable, str(HELPER), "--doctor"],
+                          capture_output=True, text=True, env=env, timeout=120)
+  assert "agy-quota" in result.stdout
+  assert "quota read" in result.stdout
+  assert "failed" in result.stdout
+  assert "history" in result.stdout
+  assert "bar" in result.stdout
+  assert result.returncode == 1, "a doctor that found a broken meter says so in its exit code"
+
+
+def test_version_comes_from_the_manifest(tmp_path):
+  env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "AGY_QUOTA_BIN": "/bin/false"}
+  result = subprocess.run([sys.executable, str(HELPER), "--version"],
+                          capture_output=True, text=True, env=env, timeout=60)
+  manifest = json.loads((ROOT / "manifest.json").read_text())
+  assert result.stdout.strip() == manifest["version"]
 
 
 def test_manifest_agrees_with_the_files_beside_it():

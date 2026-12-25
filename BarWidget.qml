@@ -52,10 +52,16 @@ BarWidget {
   // start, so this stays minutes rather than seconds.
   readonly property int intervalSeconds: Math.max(60, Number(setting("refreshIntervalSec", 300)))
   // Which account's meter the bar reflects. Matched on bucket ids (gemini-*,
-  // 3p-*) rather than on the display names, which are free to change.
+  // 3p-*) rather than on the display names, which are free to change. A
+  // keybinding can override the setting the same way a middle-click overrides
+  // the window, and the override carries the setting it was made against.
+  readonly property string providerSetting: String(setting("provider", "Gemini") || "Gemini")
+  property string providerOverride: ""
+  property string providerSeed: ""
   readonly property string provider: {
-    var raw = String(setting("provider", "Gemini") || "Gemini").toLowerCase()
-    if (raw.indexOf("cl") === 0 || raw.indexOf("3p") === 0 || raw.indexOf("third") === 0) return "claude"
+    var raw = providerOverride !== "" && providerSeed === providerSetting ? providerOverride : providerSetting
+    var value = raw.toLowerCase()
+    if (value.indexOf("cl") === 0 || value.indexOf("3p") === 0 || value.indexOf("third") === 0) return "claude"
     return "gemini"
   }
   readonly property string providerPrefix: provider === "claude" ? "3p-" : "gemini-"
@@ -74,11 +80,20 @@ BarWidget {
     if (raw.indexOf("low") === 0) return "lowest"
     return "weekly"
   }
+
+  // What the label's one number means. Percent is the default; the other two
+  // answer "how long have I got" without opening the card.
+  readonly property string labelMode: {
+    var raw = String(setting("label", "Percent") || "Percent").toLowerCase()
+    if (raw.indexOf("empty") === 0 || raw.indexOf("time") === 0) return "empty"
+    if (raw.indexOf("reset") === 0 || raw.indexOf("count") === 0) return "reset"
+    return "percent"
+  }
   readonly property int hideAbove: Math.max(0, Math.min(100, Number(setting("hideAbove", 0))))
   readonly property bool activityRefresh: setting("refreshOnActivity", true) !== false
 
   // Every limit window in the record, flattened: the popup draws one line per
-  // bucket, whatever group it belongs to, and the bar reads the lowest of them.
+  // bucket and reads whichever one the bar is showing.
   readonly property var rows: {
     var out = []
     for (var g = 0; g < groups.length; g++) {
@@ -92,6 +107,7 @@ BarWidget {
           remaining: remaining,
           resetsAt: String(bucket.resetsAt || ""),
           pace: bucket.pace || null,
+          verdict: bucket.verdict || null,
           series: Array.isArray(bucket.series) ? bucket.series : [],
           low: remaining >= 0 && remaining < 0.2
         })
@@ -136,19 +152,21 @@ BarWidget {
   // Middle-click: the other window, same provider. The choice is written where
   // the widget can watch it, so it survives a restart without touching
   // shell.json — and it carries the setting it was made against.
+  function flipProvider() {
+    var target = provider === "claude" ? "gemini" : "claude"
+    var seed = providerSetting.replace(/[^A-Za-z0-9._\/-]/g, "") || "Gemini"
+    Commons.Util.execDetached(root.toggleHelper + " provider " + target + " " + seed)
+  }
+
   function flipWindow() {
     var target = window === "weekly" ? "fivehour" : "weekly"
     var seed = metricSetting.replace(/[^A-Za-z0-9._\/-]/g, "") || "Weekly"
     Commons.Util.execDetached(root.toggleHelper + " window " + target + " " + seed)
   }
-  readonly property real lowest: {
-    var value = -1
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].remaining >= 0 && (value < 0 || rows[i].remaining < value)) value = rows[i].remaining
-    }
-    return value
-  }
-  readonly property bool low: lowest >= 0 && lowest < 0.2
+  // Urgent only for the meter the bar is actually showing. The old rule ("any
+  // bucket under 20%") kept the icon lit by windows the label never mentions.
+  readonly property bool low: headline !== null && typeof headline.remaining === "number"
+    && headline.remaining >= 0 && headline.remaining < 0.2
 
   // Drain rate and how long the meter lasts at it. Reading the raw number
   // tells you where you are; the rate tells you whether you will make it.
@@ -162,6 +180,26 @@ BarWidget {
       text += " \u00b7 " + strings.t("pace.empty").arg(spanText(pace.emptyInMs))
     }
     return text
+  }
+
+  // "Runs out 4h before the reset" when the two numbers disagree, which is the
+  // thing every other quota screen makes you work out yourself.
+  function verdictText(verdict) {
+    if (!verdict || typeof verdict.kind !== "string") return ""
+    if (verdict.kind === "short" && verdict.marginMs > 0) {
+      return strings.t("verdict.short").arg(spanText(verdict.marginMs))
+    }
+    if (verdict.kind === "lasts" && verdict.marginMs > 0) {
+      return strings.t("verdict.spare").arg(spanText(verdict.marginMs))
+    }
+    if (verdict.kind === "lasts") return strings.t("verdict.lasts")
+    return ""
+  }
+
+  // What a row says under its meter: the warning when there is one, else the rate.
+  function rowNote(pace, remaining, verdict) {
+    if (verdict && verdict.kind === "short") return verdictText(verdict)
+    return paceText(pace, remaining)
   }
 
   function paceSuffix(pace, remaining) {
@@ -222,22 +260,44 @@ BarWidget {
     return strings.t("reset.minutes").arg(minutes)
   }
 
-  readonly property bool healthy: hideAbove > 0 && answered && headline !== null
-    && typeof headline.remaining === "number" && headline.remaining * 100 >= hideAbove
+  // Hiding the number only makes sense for a percentage; a countdown is the
+  // whole point of the other two modes.
+  readonly property bool healthy: labelMode === "percent" && hideAbove > 0 && answered
+    && headline !== null && typeof headline.remaining === "number"
+    && headline.remaining * 100 >= hideAbove
+
+  readonly property string labelValue: {
+    if (!headline) return strings.t("widget.unknown")
+    if (labelMode === "reset") {
+      var left = countdown(String(headline.resetsAt || ""), nowMs)
+      if (left !== "") return left
+    }
+    if (labelMode === "empty" && headline.pace && typeof headline.pace.emptyInMs === "number"
+        && headline.pace.emptyInMs > 0) {
+      return spanText(headline.pace.emptyInMs)
+    }
+    return percentOf(headline.remaining)
+  }
 
   readonly property string label: {
     if (!answered) return failed ? strings.t("widget.failedLabel") : strings.t("widget.loading")
     // Above the threshold the number steps aside and only the glyph stays, so
     // a healthy day is quiet but still clickable.
     if (healthy) return "\u{f028a}"
-    return "\u{f028a} " + percentOf(headline ? headline.remaining : -1)
+    return "\u{f028a} " + labelValue
   }
 
   readonly property string tooltip: {
     if (!answered) return failed ? (failure || strings.t("widget.failed")) : strings.t("widget.loading")
-    var parts = []
+    var words = strings.t(window === "fivehour" ? "widget.fivehour"
+      : (window === "lowest" ? "widget.tightest" : "widget.week"))
+    var parts = [root.providerName + " \u00b7 " + words]
     for (var i = 0; i < rows.length; i++) {
-      parts.push(rows[i].title + " " + percentOf(rows[i].remaining) + " " + strings.t("widget.left") + paceSuffix(rows[i].pace, rows[i].remaining))
+      var row = rows[i]
+      var line = row.title + " " + percentOf(row.remaining) + " " + strings.t("widget.left") + paceSuffix(row.pace, row.remaining)
+      var verdict = verdictText(row.verdict)
+      if (verdict !== "") line += " \u2014 " + verdict
+      parts.push(line)
     }
     if (failed) parts.push(strings.t("widget.staleAge").arg(root.age(root.fetchedAtMs, Date.now())))
     if (failed && hint) parts.push(hint)
@@ -322,6 +382,9 @@ BarWidget {
     target: "lukexodus.agy-quota"
     function toggle(): void { root.togglePopup() }
     function refresh(): void { root.refresh() }
+    // The middle-click, and the provider switch, for a keybinding.
+    function flipWindow(): void { root.flipWindow() }
+    function flipProvider(): void { root.flipProvider() }
   }
 
   Translations {
@@ -360,6 +423,29 @@ BarWidget {
     onLoadFailed: {
       root.windowOverride = ""
       root.windowSeed = ""
+    }
+  }
+
+  // The provider a keybinding picked, if any. Absent means the setting decides.
+  FileView {
+    id: providerFile
+    path: root.stateDir + "/provider.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var parsed = null
+      try {
+        parsed = JSON.parse(text())
+      } catch (error) {
+        parsed = null
+      }
+      root.providerOverride = parsed && typeof parsed.provider === "string" ? parsed.provider : ""
+      root.providerSeed = parsed && typeof parsed.seed === "string" ? parsed.seed : ""
+    }
+    onLoadFailed: {
+      root.providerOverride = ""
+      root.providerSeed = ""
     }
   }
 
@@ -471,7 +557,9 @@ BarWidget {
     property var points: []
     property color tone: Commons.Color.accent
     implicitHeight: Style.space(12)
-    readonly property real step: width / Math.max(1, points.length)
+    // Capped and right-anchored: with three samples the strip should look like
+    // three thin bars against the right edge, not three blocks filling the row.
+    readonly property real step: Math.min(Style.space(3), width / Math.max(1, points.length))
     // Scaled to the series' own range rather than 0-100%: the meter above
     // already says how much is left, so this only has to show the shape. The
     // floor on the range keeps a flat day from looking like a cliff.
@@ -498,7 +586,7 @@ BarWidget {
         required property int index
         readonly property real raw: Math.max(0, Math.min(1, Number(modelData[1]) || 0))
         readonly property real value: Math.max(0, Math.min(1, (raw - spark.window.low) / spark.span))
-        x: Math.round(index * spark.step)
+        x: Math.round(spark.width - (spark.points.length - index) * spark.step)
         width: Math.max(1, Math.round(spark.step) - 1)
         height: Math.max(1, Math.round(value * spark.height))
         y: spark.height - height
@@ -614,9 +702,10 @@ BarWidget {
             Text {
               id: paceLabel
               textFormat: Text.PlainText
-              text: root.paceText(row.modelData.pace, row.modelData.remaining)
-              color: Commons.Color.popups.text
-              opacity: 0.55
+              text: root.rowNote(row.modelData.pace, row.modelData.remaining, row.modelData.verdict)
+              color: row.modelData.verdict && row.modelData.verdict.kind === "short"
+                ? Commons.Color.urgent : Commons.Color.popups.text
+              opacity: row.modelData.verdict && row.modelData.verdict.kind === "short" ? 1 : 0.55
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               anchors.left: parent.left
