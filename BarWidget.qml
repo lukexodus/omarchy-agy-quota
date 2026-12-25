@@ -51,9 +51,25 @@ BarWidget {
   // A reading is one status call, but the CLI still takes a few seconds to
   // start, so this stays minutes rather than seconds.
   readonly property int intervalSeconds: Math.max(60, Number(setting("refreshIntervalSec", 300)))
-  // Which meter the bar prints, and when the number may step aside.
-  readonly property string metric: {
-    var raw = String(setting("metric", "Weekly") || "Weekly").toLowerCase()
+  // Which account's meter the bar reflects. Matched on bucket ids (gemini-*,
+  // 3p-*) rather than on the display names, which are free to change.
+  readonly property string provider: {
+    var raw = String(setting("provider", "Gemini") || "Gemini").toLowerCase()
+    if (raw.indexOf("cl") === 0 || raw.indexOf("3p") === 0 || raw.indexOf("third") === 0) return "claude"
+    return "gemini"
+  }
+  readonly property string providerPrefix: provider === "claude" ? "3p-" : "gemini-"
+  readonly property string providerName: provider === "claude" ? "Claude/GPT" : "Gemini"
+
+  // The window the label starts on. A middle-click overrides it, and the
+  // override yields as soon as this setting changes, so the setting never
+  // silently stops working.
+  readonly property string metricSetting: String(setting("metric", "Weekly") || "Weekly")
+  property string windowOverride: ""
+  property string windowSeed: ""
+  readonly property string window: {
+    if (windowOverride !== "" && windowSeed === metricSetting) return windowOverride
+    var raw = metricSetting.toLowerCase()
     if (raw.indexOf("5") === 0 || raw.indexOf("five") === 0) return "fivehour"
     if (raw.indexOf("low") === 0) return "lowest"
     return "weekly"
@@ -94,12 +110,13 @@ BarWidget {
     return null
   }
 
-  // Which meter the bar prints. Weekly is the default because it is the one
-  // that runs out first; `lowest` follows whichever is tightest right now.
+  // The one meter the bar prints: the chosen provider, in the chosen window.
+  // Weekly is the default because it is the one that runs out first; `lowest`
+  // follows whichever of that provider's windows is tightest right now.
   readonly property var headline: {
-    if (metric === "lowest") return tightestBucket()
-    if (metric === "fivehour") return findBucket("gemini-5h") || findBucket("gemini-weekly")
-    return findBucket("gemini-weekly")
+    if (window === "lowest") return tightestBucket()
+    var wanted = providerPrefix + (window === "fivehour" ? "5h" : "weekly")
+    return findBucket(wanted) || findBucket(providerPrefix + "weekly") || findBucket(wanted)
   }
 
   function tightestBucket() {
@@ -107,12 +124,22 @@ BarWidget {
     for (var g = 0; g < groups.length; g++) {
       var buckets = (groups[g] || {}).buckets || []
       for (var b = 0; b < buckets.length; b++) {
+        if (String(buckets[b].id || "").indexOf(providerPrefix) !== 0) continue
         var value = buckets[b].remaining
         if (typeof value !== "number" || value < 0) continue
         if (best === null || value < best.remaining) best = buckets[b]
       }
     }
     return best
+  }
+
+  // Middle-click: the other window, same provider. The choice is written where
+  // the widget can watch it, so it survives a restart without touching
+  // shell.json — and it carries the setting it was made against.
+  function flipWindow() {
+    var target = window === "weekly" ? "fivehour" : "weekly"
+    var seed = metricSetting.replace(/[^A-Za-z0-9._\/-]/g, "") || "Weekly"
+    Commons.Util.execDetached(root.toggleHelper + " window " + target + " " + seed)
   }
   readonly property real lowest: {
     var value = -1
@@ -312,6 +339,30 @@ BarWidget {
     onLoaded: root.apply(text())
   }
 
+  // The window a middle-click picked, if any. Absent means the setting decides.
+  FileView {
+    id: windowFile
+    path: root.stateDir + "/window.json"
+    watchChanges: true
+    // Absent until the first middle-click, which is not a problem to log.
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var parsed = null
+      try {
+        parsed = JSON.parse(text())
+      } catch (error) {
+        parsed = null
+      }
+      root.windowOverride = parsed && typeof parsed.metric === "string" ? parsed.metric : ""
+      root.windowSeed = parsed && typeof parsed.seed === "string" ? parsed.seed : ""
+    }
+    onLoadFailed: {
+      root.windowOverride = ""
+      root.windowSeed = ""
+    }
+  }
+
   // The on/off switch itself. Watching the file means a keybinding flips it
   // without a shell restart, and the choice survives one.
   FileView {
@@ -400,6 +451,10 @@ BarWidget {
     dimmed: root.failed && root.answered
     tooltipText: root.tooltip
     onPressed: function(mouseButton) {
+      if (mouseButton === Qt.MiddleButton) {
+        root.flipWindow()
+        return
+      }
       if (mouseButton === Qt.RightButton) {
         root.refresh(true)
         return

@@ -16,6 +16,7 @@ STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agy-quota"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/agy-quota"
 FILE="$STATE/paused"
 PLACEMENT="$STATE/placement.json"
+WINDOW="$STATE/window.json"
 mkdir -p "$STATE"
 
 # Older builds kept both in the cache directory; carry them over once.
@@ -27,6 +28,7 @@ export OMARCHY_SHELL_IPC_TIMEOUT="${OMARCHY_SHELL_IPC_TIMEOUT:-15s}"
 
 usage() {
   echo "Usage: agy-quota-widget [on|off|toggle|status|where]"
+  echo "       agy-quota-widget window [weekly|fivehour|toggle] [seed]"
 }
 
 # The section the widget sits in and the id it comes after, as JSON, or
@@ -72,6 +74,29 @@ restore() {
   omarchy bar put "$ID" >/dev/null 2>&1 || true
 }
 
+# Which window the bar label prints. The widget reads this file, so a
+# middle-click changes the label without a shell restart. The seed is the
+# `metric` setting the choice was made against: change the setting and the
+# override stops applying instead of shadowing it forever.
+window_command() {
+  local target="${1:-toggle}" seed="${2:-}" current=""
+  [[ -s $WINDOW ]] && current=$(jq -r '.metric // empty' "$WINDOW" 2>/dev/null)
+  case "$target" in
+    toggle)
+      if [[ $current == fivehour ]]; then target=weekly; else target=fivehour; fi
+      ;;
+    week | weekly) target=weekly ;;
+    5h | five | fivehour) target=fivehour ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+  jq -cn --arg metric "$target" --arg seed "$seed" '{metric: $metric, seed: $seed}' >"$WINDOW.tmp" &&
+    mv "$WINDOW.tmp" "$WINDOW" || exit 1
+  echo "$target"
+}
+
 case "${1:-toggle}" in
   off | pause)
     remember
@@ -100,6 +125,11 @@ case "${1:-toggle}" in
     ;;
   where)
     placement
+    exit 0
+    ;;
+  window)
+    shift
+    window_command "$@"
     exit 0
     ;;
   -h | --help)

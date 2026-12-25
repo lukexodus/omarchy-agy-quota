@@ -313,6 +313,37 @@ def test_every_string_the_widget_asks_for_exists():
   assert not missing, missing
 
 
+def test_the_ids_the_widget_builds_are_the_ids_agy_sends(quota):
+  # The bar picks a meter as provider prefix + window, so those two strings have
+  # to keep matching what the CLI reports for each group.
+  groups = quota.normalize({"command": {"data": {"groups": [
+    {"name": "Gemini", "buckets": [{"id": "gemini-weekly"}, {"id": "gemini-5h"}]},
+    {"name": "Claude/GPT", "buckets": [{"id": "3p-weekly"}, {"id": "3p-5h"}]},
+  ]}}})
+  ids = {bucket["id"] for group in groups for bucket in group["buckets"]}
+  assert {"gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"} == ids
+  assert [group["name"] for group in groups] == ["Gemini", "Claude/GPT"]
+  for prefix in ("gemini-", "3p-"):
+    for window in ("weekly", "5h"):
+      assert prefix + window in ids
+
+
+def test_window_helper_toggles_and_carries_its_seed(tmp_path):
+  env = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "state"), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+  helper = ROOT / "bin" / "agy-quota-widget"
+
+  def run(*args):
+    return subprocess.run([str(helper), *args], capture_output=True, text=True, env=env, timeout=60)
+
+  assert run("window", "fivehour", "Weekly").stdout.strip() == "fivehour"
+  stored = json.loads((tmp_path / "state" / "agy-quota" / "window.json").read_text())
+  assert stored == {"metric": "fivehour", "seed": "Weekly"}
+  # Toggling reads the stored window, not the setting.
+  assert run("window", "toggle", "Weekly").stdout.strip() == "weekly"
+  assert run("window", "toggle", "Weekly").stdout.strip() == "fivehour"
+  assert run("window", "nonsense").returncode == 2
+
+
 def test_manifest_agrees_with_the_files_beside_it():
   manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
   assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])

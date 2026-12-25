@@ -7,7 +7,8 @@ Live [Antigravity](https://antigravity.google/) (`agy`) quota in the Omarchy bar
 
 ## What it shows
 
-One bar label with the weekly Gemini meter, and a card with every limit window in the account:
+One bar label with the meter you choose — Gemini's own, or the Claude/GPT group, weekly or 5-hour —
+and a card with every limit window in the account:
 
 - **Gemini · Weekly** and **Gemini · 5-hour** — the group `agy` shares across its Gemini models
 - **Claude/GPT · Weekly** and **Claude/GPT · 5-hour** — the third-party models group
@@ -44,11 +45,18 @@ section, but any section works — the widget sizes itself to its label.
 
 ## Use
 
-- **Left-click** the label for the card, **right-click** to read the quota again immediately.
+- **Left-click** the label for the card, **right-click** to read the quota again immediately,
+  **middle-click** to switch the label between that provider's weekly and 5-hour window. The switch
+  is remembered across restarts, and it steps aside as soon as you change the `metric` setting, so
+  the setting never silently stops working.
 - **Widget settings** (plugin settings in Omarchy, or inline in the bar entry in `shell.json`):
   - `refreshIntervalSec` — how often to read, default 300 s, minimum 60. One reading is a few seconds
     of `agy` start-up, so minutes rather than seconds is the sane range.
-  - `metric` — `Weekly` (default), `5-hour`, or `Lowest`. Which meter the bar label prints.
+  - `provider` — `Gemini` (default) or `Claude/GPT`. Which group the bar label reflects. Matched on
+    the bucket ids `agy` reports (`gemini-*`, `3p-*`), so a display rename cannot point it at the
+    wrong account; the card always lists both groups.
+  - `metric` — `Weekly` (default), `5-hour`, or `Lowest`. The window the label starts on (with
+    `Lowest`, the tightest of that provider's windows). A middle-click overrides it.
   - `hideAbove` — a percentage, default 0. At or above it the label keeps only the glyph and drops
     the number, so a healthy day stays quiet. 0 always shows the number.
   - `refreshOnActivity` — default on. A `stat` of `agy`'s own history file every two minutes, and a
@@ -131,10 +139,11 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
 python3 -m pytest tests -q
 ```
 
-28 tests over the parsing, the failure classification, the freshness window and the lock, the sample
+30 tests over the parsing, the failure classification, the freshness window and the lock, the sample
 history (throttling, jumps, pruning), the pace fit (drain, flat, restarted windows, too little data),
-refill classification, the watcher's transitions, and the widget's own contract: every string key it
-asks for exists, and the manifest's defaults match its schema. CI runs them on every push with
+refill classification, the watcher's transitions, the middle-click helper's toggle-and-seed, and the
+widget's own contract: the bucket ids it builds are the ids `agy` sends, every string key it asks for
+exists, and the manifest's defaults match its schema. CI runs them on every push with
 `bash -n` and `py_compile` alongside.
 
 ## Remove
@@ -151,6 +160,8 @@ MIT — see [LICENSE](LICENSE).
 
 ## Version history
 
+- **1.2.0** — `provider` (Gemini or Claude/GPT) and middle-click to switch the label's window, with
+  the choice remembered per setting; the `Lowest` window now means "tightest of this provider".
 - **1.1.0** — drain rate and time to empty per meter, a two-day sparkline, refill provenance (new
   window vs. the deadline unchanged), the `metric` and `hideAbove` settings, activity-driven refresh,
   tests and CI, `contrib/` units.

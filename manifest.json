@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "lukexodus.agy-quota",
   "name": "Antigravity quota",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "lukexodus",
-  "description": "Live Antigravity (agy) quota in the bar: weekly and 5-hour meters read from `agy usage`, with drain rate, time to empty and refill provenance, and no agent turn off the quota",
+  "description": "Live Antigravity (agy) quota in the bar: Gemini or Claude/GPT meters read from `agy usage`, with drain rate, time to empty and refill provenance, and no agent turn off the quota",
   "kinds": [
     "bar-widget"
   ],
@@ -24,6 +24,7 @@
     "defaultSection": "right",
     "defaults": {
       "refreshIntervalSec": 300,
+      "provider": "Gemini",
       "metric": "Weekly",
       "hideAbove": 0,
       "refreshOnActivity": true
@@ -40,16 +41,27 @@
         "description": "How often `agy usage` is asked. It reads Google's quota endpoint directly: no agent turn, and nothing comes off the quota."
       },
       {
+        "key": "provider",
+        "type": "enum",
+        "label": "Provider",
+        "options": [
+          "Gemini",
+          "Claude/GPT"
+        ],
+        "defaultValue": "Gemini",
+        "description": "Which account's meter the bar reflects. Gemini is the group that runs out first; Claude/GPT is the third-party group. The card always lists both."
+      },
+      {
         "key": "metric",
         "type": "enum",
-        "label": "Bar metric",
+        "label": "Default window",
         "options": [
           "Weekly",
           "5-hour",
           "Lowest"
         ],
         "defaultValue": "Weekly",
-        "description": "Which meter the bar prints. Weekly is the one that runs out first; Lowest follows whichever limit is tightest right now."
+        "description": "Which window the label starts on: Weekly, 5-hour, or the tightest of that provider. A middle-click overrides it until you change this setting."
       },
       {
         "key": "hideAbove",

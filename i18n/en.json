@@ -10,7 +10,7 @@
   "popup.updated": "updated %1",
   "popup.stale": "The last refresh failed, so these are the last known numbers.",
   "popup.loading": "Waiting for the first reading.",
-  "popup.hint": "Right-click the icon to read again.",
+  "popup.hint": "Right-click to read again. Middle-click switches between the week and the 5-hour window.",
   "age.now": "just now",
   "age.minutes": "%1m ago",
   "age.hours": "%1h ago",
