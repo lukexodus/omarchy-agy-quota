@@ -1,0 +1,23 @@
+{
+  "widget.loading": "…",
+  "widget.failedLabel": "—",
+  "widget.unknown": "—",
+  "widget.left": "left",
+  "widget.stale": "(last known)",
+  "widget.unreadable": "unreadable answer",
+  "widget.failed": "quota unavailable",
+  "popup.title": "Antigravity quota",
+  "popup.updated": "updated %1",
+  "popup.stale": "The refresh failed, so these are the last known numbers.",
+  "popup.loading": "Waiting for the first reading.",
+  "popup.hint": "Right-click the icon to read again.",
+  "age.now": "just now",
+  "age.minutes": "%1m ago",
+  "age.hours": "%1h ago",
+  "age.days": "%1d ago",
+  "reset.now": "resetting now",
+  "reset.minutes": "%1m",
+  "reset.hours": "%1h %2m",
+  "reset.days": "%1d %2h",
+  "popup.turnOff": "Turn off"
+}

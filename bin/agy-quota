@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Antigravity (agy) quota without starting an agent turn.
+
+`agy usage` asks Google's quota endpoint directly: no model call, no tokens,
+no conversation, so nothing comes off the meter. This wraps its answer into
+one small JSON record for the bar widget and keeps a last-good copy, so a
+refresh that fails shows the last known numbers instead of a blank meter.
+
+  agy-quota            # JSON, for the widget
+  agy-quota --text     # aligned lines, for a terminal
+  agy-quota --notify   # desktop notification, for a keybinding
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+def agy_binary() -> str:
+  chosen = os.environ.get("AGY_QUOTA_BIN")
+  if chosen:
+    return chosen
+  # systemd's PATH is not the shell's, and ~/.local/bin holds the CLI kept
+  # current, so name it rather than trusting whichever comes first.
+  local = Path.home() / ".local" / "bin" / "agy"
+  return str(local) if local.exists() else "agy"
+
+
+# The CLI this reads quota through. `agy usage` handles auth and refresh.
+AGY = agy_binary()
+FETCH_TIMEOUT = 90
+GLYPH = "\U000f028a"
+LOW_WATERMARK = 0.2
+RESET_JUMP = 0.05
+SHORT_NAMES = {
+  "Weekly Limit Remaining": "Weekly",
+  "Five Hour Limit Remaining": "5-hour",
+}
+# Google names the groups by what they cover; on a bar card the short form
+# keeps a row from eliding before the numbers do.
+SHORT_GROUPS = {
+  "Gemini Models": "Gemini",
+  "Claude and GPT models": "Claude/GPT",
+}
+
+
+def cache_dir() -> Path:
+  base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+  path = Path(base) / "agy-quota"
+  path.mkdir(parents=True, exist_ok=True)
+  return path
+
+
+def fraction(value):
+  """A quota fraction read off the network: anything but a real 0-1 number is nothing."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return None
+  if value != value or value < 0 or value > 1:
+    return None
+  return round(float(value), 4)
+
+
+def reason(result) -> str:
+  lines = [line.strip() for line in (result.stderr or "").strip().splitlines() if line.strip()]
+  return lines[-1] if lines else f"agy usage exited {result.returncode}"
+
+
+def fetch():
+  log = cache_dir() / "agy.log"
+  # --log-file is a top-level flag, so it goes before the subcommand; the
+  # usage subcommand would reject it. It keeps a poll every few minutes from
+  # leaving one cli-*.log per call in ~/.gemini/antigravity-cli/log.
+  result = subprocess.run(
+    [AGY, "--log-file", str(log), "usage", "--json"],
+    capture_output=True,
+    text=True,
+    timeout=FETCH_TIMEOUT,
+  )
+  if result.returncode != 0:
+    raise RuntimeError(reason(result))
+  return json.loads(result.stdout)
+
+
+def normalize(payload) -> list:
+  data = ((payload or {}).get("command") or {}).get("data") or {}
+  groups = []
+  for group in data.get("groups") or []:
+    if not isinstance(group, dict):
+      continue
+    buckets = []
+    for bucket in group.get("buckets") or []:
+      if not isinstance(bucket, dict):
+        continue
+      name = str(bucket.get("name") or "")
+      buckets.append({
+        "id": str(bucket.get("id") or ""),
+        "label": SHORT_NAMES.get(name, name),
+        "remaining": fraction(bucket.get("remaining_fraction")),
+        "resetsAt": str(bucket.get("reset_time") or ""),
+        "detail": str(bucket.get("description") or ""),
+      })
+    groups.append({"name": SHORT_GROUPS.get(str(group.get("name") or ""), str(group.get("name") or "")), "buckets": buckets})
+  return groups
+
+
+def record(ok: bool, groups: list, fetched_at: int, error: str = "") -> dict:
+  tightest = None
+  for group in groups:
+    for bucket in group["buckets"]:
+      value = bucket.get("remaining")
+      if value is not None and (tightest is None or value < tightest):
+        tightest = value
+  return {
+    "ok": ok,
+    "fetchedAt": fetched_at,
+    "groups": groups,
+    "tightest": tightest,
+    "error": error,
+  }
+
+
+def read_last():
+  try:
+    with open(cache_dir() / "last.json", encoding="utf-8") as handle:
+      return json.load(handle)
+  except Exception:
+    return None
+
+
+def write_last(rec: dict) -> None:
+  path = cache_dir() / "last.json"
+  tmp = path.with_suffix(".tmp")
+  with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(rec, handle)
+  os.replace(tmp, path)
+
+
+def current() -> dict:
+  try:
+    groups = normalize(fetch())
+    if not groups:
+      raise RuntimeError("agy usage sent no quota groups")
+    rec = record(True, groups, int(time.time() * 1000))
+    write_last(rec)
+    return rec
+  except Exception as exc:
+    last = read_last()
+    if isinstance(last, dict) and last.get("groups"):
+      last = dict(last)
+      last["ok"] = False
+      last["error"] = str(exc)
+      return last
+    return record(False, [], 0, str(exc))
+
+
+def percent(value) -> str:
+  return "-" if value is None else f"{round(value * 100)}%"
+
+
+def countdown(iso: str) -> str:
+  if not iso:
+    return ""
+  try:
+    when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+  except Exception:
+    return ""
+  seconds = (when - datetime.now(timezone.utc)).total_seconds()
+  if seconds <= 0:
+    return "now"
+  minutes = int(seconds // 60)
+  days, hours, mins = minutes // 1440, (minutes % 1440) // 60, minutes % 60
+  if days:
+    return f"{days}d {hours}h"
+  if hours:
+    return f"{hours}h {mins}m"
+  return f"{mins}m"
+
+
+def text(rec: dict) -> str:
+  lines = []
+  for group in rec.get("groups") or []:
+    for bucket in group.get("buckets") or []:
+      reset = countdown(bucket.get("resetsAt") or "")
+      name = f"{group.get('name', '')} - {bucket.get('label', '')}"
+      line = f"{name:<34} {percent(bucket.get('remaining')):>5} left"
+      if reset:
+        line += f"   resets in {reset}"
+      lines.append(line)
+  if not lines:
+    lines.append(f"quota unavailable: {rec.get('error') or 'no answer'}")
+  elif not rec.get("ok"):
+    lines.append(f"(last known - {rec.get('error') or 'refresh failed'})")
+  return "\n".join(lines)
+
+
+def send(headline: str, body: str, urgency: str = "normal") -> None:
+  subprocess.run(
+    ["omarchy-notification-send", "-u", urgency, "-g", GLYPH, headline, body],
+    check=False,
+  )
+
+
+def notify(rec: dict) -> None:
+  tightest = rec.get("tightest")
+  if tightest is None:
+    urgency = "normal"
+  elif tightest <= 0.05:
+    urgency = "critical"
+  elif tightest <= 0.2:
+    urgency = "normal"
+  else:
+    urgency = "low"
+  send("Antigravity quota", text(rec), urgency)
+
+
+def watch_state_path() -> Path:
+  return cache_dir() / "watch.json"
+
+
+def read_watch() -> dict:
+  try:
+    with open(watch_state_path(), encoding="utf-8") as handle:
+      state = json.load(handle)
+  except Exception:
+    return {}
+  return state if isinstance(state, dict) else {}
+
+
+def write_watch(state: dict) -> None:
+  path = watch_state_path()
+  tmp = path.with_suffix(".tmp")
+  with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(state, handle)
+  os.replace(tmp, path)
+
+
+def watch() -> int:
+  """Speak only when something changed: a weekly meter refilled, or a bucket
+  fell under 20% where banked resets unlock. Silent otherwise, so a timer can
+  run it around the clock without becoming noise."""
+  rec = current()
+  if not rec.get("groups"):
+    return 1
+  state = read_watch()
+  seen = state.get("buckets") if isinstance(state.get("buckets"), dict) else {}
+  flagged = state.get("low") if isinstance(state.get("low"), dict) else {}
+  refilled, drained = [], []
+  for group in rec["groups"]:
+    for bucket in group["buckets"]:
+      key = bucket.get("id") or ""
+      now = bucket.get("remaining")
+      if not key or now is None:
+        continue
+      was = seen.get(key)
+      name = f"{group['name']} {bucket['label']}"
+      # A weekly meter only moves up when Google refilled it: a new week, a
+      # banked reset, or a holiday reset. 5-hour meters refill on their own
+      # every few hours, so they stay quiet.
+      if key.endswith("-weekly") and was is not None and now - was > RESET_JUMP:
+        left = countdown(bucket.get("resetsAt") or "")
+        refilled.append(f"{name} is back to {percent(now)}" + (f", {left} to go" if left else ""))
+        flagged[key] = False
+      if now < LOW_WATERMARK:
+        if was is not None and was >= LOW_WATERMARK and not flagged.get(key):
+          drained.append(f"{name} is down to {percent(now)}")
+          flagged[key] = True
+      else:
+        flagged[key] = False
+      seen[key] = now
+  write_watch({"buckets": seen, "low": flagged})
+  for line in refilled + drained:
+    print(line)
+  if refilled:
+    send("Antigravity quota refilled", "\n".join(refilled), "normal")
+  if drained:
+    send(
+      "Antigravity quota under 20%",
+      "\n".join(drained) + "\nBanked resets unlock below 20%; claim one from /usage.",
+      "low",
+    )
+  return 0
+
+
+def main() -> int:
+  args = set(sys.argv[1:])
+  if "--watch" in args:
+    return watch()
+  rec = current()
+  if "--text" in args:
+    print(text(rec))
+  elif "--notify" in args:
+    notify(rec)
+  else:
+    print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+  return 0 if rec.get("ok") else 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

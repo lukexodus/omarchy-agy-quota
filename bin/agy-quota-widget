@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Turn the Antigravity quota meter off and on.
+#
+# The widget watches a file rather than a shell.json setting, so switching it
+# takes effect without restarting the shell. Where it sits is remembered when
+# it is switched off, and put back when it is switched on again if something
+# else has since taken it off the bar, so the meter returns to the place it
+# was left in rather than to a default corner.
+set -uo pipefail
+
+ID="lukexodus.agy-quota"
+SHELL_JSON="$HOME/.config/omarchy/shell.json"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/agy-quota"
+FILE="$CACHE/paused"
+PLACEMENT="$CACHE/placement.json"
+mkdir -p "$CACHE"
+# `omarchy bar put` goes through the shell, which cuts a slow call off at 2s.
+export OMARCHY_SHELL_IPC_TIMEOUT="${OMARCHY_SHELL_IPC_TIMEOUT:-15s}"
+
+usage() {
+  echo "Usage: agy-quota-widget [on|off|toggle|status|where]"
+}
+
+# The section the widget sits in and the id it comes after, as JSON, or
+# nothing when it is not in a bar section at all.
+placement() {
+  [[ -f $SHELL_JSON ]] || return 0
+  jq -c --arg id "$ID" '
+    (.bar.layout | to_entries[]) as $section
+    | ([$section.value[] | if type == "object" then .id else . end] | index($id)) as $at
+    | select($at != null)
+    | {section: $section.key,
+       after: (if $at == 0 then null
+               else ($section.value[$at - 1] | if type == "object" then .id else . end)
+               end)}
+  ' "$SHELL_JSON" 2>/dev/null | head -1
+}
+
+remember() {
+  local where
+  where=$(placement)
+  [[ -n $where ]] && printf '%s\n' "$where" >"$PLACEMENT"
+  return 0
+}
+
+restore() {
+  # Still in a section: the bar kept its place, nothing to put back.
+  [[ -z $(placement) ]] || return 0
+  local where="" section="" after=""
+  [[ -s $PLACEMENT ]] && where=$(cat "$PLACEMENT")
+  [[ -n ${where:-} ]] || return 0
+  section=$(jq -r '.section // empty' <<<"$where" 2>/dev/null)
+  after=$(jq -r '.after // empty' <<<"$where" 2>/dev/null)
+  [[ -n $section ]] || return 0
+
+  # Anchored to the widget it followed, so it lands back in the same slot even
+  # if the section has been rearranged since.
+  if [[ -n $after ]]; then
+    omarchy bar put "$ID" --section "$section" --after "$after" >/dev/null 2>&1 && return 0
+  fi
+  omarchy bar put "$ID" --section "$section" --index 0 >/dev/null 2>&1 && return 0
+  # The remembered section no longer takes it: let the widget's own default
+  # section decide rather than leave it placed nowhere.
+  omarchy bar put "$ID" >/dev/null 2>&1 || true
+}
+
+case "${1:-toggle}" in
+  off | pause)
+    remember
+    printf '1\n' >"$FILE"
+    state="off"
+    ;;
+  on | resume)
+    rm -f "$FILE"
+    restore
+    state="on"
+    ;;
+  toggle)
+    if [[ -s $FILE ]]; then
+      rm -f "$FILE"
+      restore
+      state="on"
+    else
+      remember
+      printf '1\n' >"$FILE"
+      state="off"
+    fi
+    ;;
+  status)
+    if [[ -s $FILE ]]; then echo off; else echo on; fi
+    exit 0
+    ;;
+  where)
+    placement
+    exit 0
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+# The meter disappears when it is switched off, so say so rather than leave
+# the bar quietly changed.
+if [[ ${AGY_QUOTA_QUIET:-0} != 1 ]]; then
+  omarchy-notification-send -u low -g "󰊚" "Antigravity quota meter" "The bar meter is $state." || true
+fi

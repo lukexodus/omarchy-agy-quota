@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "lukexodus.agy-quota",
+  "name": "Antigravity quota",
+  "version": "1.0.0",
+  "author": "lukexodus",
+  "description": "Live Antigravity (agy) quota in the bar: weekly and 5-hour meters read from `agy usage`, with no agent turn and nothing off the quota",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Antigravity quota",
+    "description": "Weekly and 5-hour Antigravity quota at a glance, with every limit and its reset time on click",
+    "category": "AI",
+    "aliases": [
+      "agy",
+      "antigravity",
+      "quota"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 300
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 60,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 300,
+        "description": "How often `agy usage` is asked. It reads Google's quota endpoint directly: no agent turn, and nothing comes off the quota."
+      }
+    ]
+  },
+  "license": "MIT"
+}
