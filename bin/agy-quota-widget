@@ -10,10 +10,18 @@ set -uo pipefail
 
 ID="lukexodus.agy-quota"
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
+# The switch and the remembered place are user state, not cache: a cleaner
+# wiping ~/.cache must not silently switch the meter back on or lose its home.
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agy-quota"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/agy-quota"
-FILE="$CACHE/paused"
-PLACEMENT="$CACHE/placement.json"
-mkdir -p "$CACHE"
+FILE="$STATE/paused"
+PLACEMENT="$STATE/placement.json"
+mkdir -p "$STATE"
+
+# Older builds kept both in the cache directory; carry them over once.
+for old in paused placement.json; do
+  [[ -e "$STATE/$old" || ! -e "$CACHE/$old" ]] || mv "$CACHE/$old" "$STATE/$old"
+done
 # `omarchy bar put` goes through the shell, which cuts a slow call off at 2s.
 export OMARCHY_SHELL_IPC_TIMEOUT="${OMARCHY_SHELL_IPC_TIMEOUT:-15s}"
 

@@ -97,19 +97,33 @@ systemctl --user enable --now agy-quota-watch.timer
 - `BarWidget.qml` draws the label and the `PopupCard`, and polls `bin/agy-quota --json` on its timer.
   It paints the previous reading from the cache before the first call returns, so a shell restart
   shows numbers at once instead of a placeholder.
-- `bin/agy-quota` runs `agy --log-file <cache> usage --json` and normalises the answer. A failed
-  refresh keeps the last known numbers and marks them stale rather than blanking the meter.
+- `bin/agy-quota` runs `agy --log-file /dev/null usage --json` and normalises the answer. A failed
+  refresh keeps the last known numbers, records why (`signed-out`, `offline`, `tls`, `timeout`,
+  `shape`) and carries a line that says what to do about it.
 - `bin/agy-quota-widget` flips a watched file, which is what makes the switch work in the tray just
   as well as on the bar, without restarting the shell.
 
-State lives in `${XDG_CACHE_HOME:-~/.cache}/agy-quota/` (`last.json`, `watch.json`, `paused`,
-`placement.json`, plus the CLI log). Deleting that directory only costs you the cache.
+### What keeps it honest
+
+- **One fetch at a time.** Every caller — the widget's timer, the watcher, a keybinding — takes a
+  lock, and a reading younger than ten seconds is reused rather than probed again, so pollers cannot
+  multiply into concurrent CLI starts and token refreshes. `--force` is the one way to insist on a
+  fresh read, and it is what a right-click does.
+- **No hung meter.** `agy` is wrapped in a 45 s `timeout`, and the widget has its own 70 s watchdog
+  that frees the timer even if the wrapper is wedged. A reading that failed to refresh keeps its
+  number but dims the label and names its age in the tooltip, instead of freezing silently.
+- **No log growth.** The CLI writes to `/dev/null`; set `AGY_QUOTA_LOG` to a path to keep one while
+  debugging.
+- **State where it belongs.** The switch and the remembered position live in
+  `${XDG_STATE_HOME:-~/.local/state}/agy-quota/`, so a cache cleaner cannot switch the meter back on
+  behind your back. Readings and the watcher's state stay in
+  `${XDG_CACHE_HOME:-~/.cache}/agy-quota/`.
 
 ## Remove
 
 ```bash
 omarchy plugin remove lukexodus.agy-quota
-rm -rf ~/.cache/agy-quota
+rm -rf ~/.cache/agy-quota ~/.local/state/agy-quota
 systemctl --user disable --now agy-quota-watch.timer 2>/dev/null  # if you added the timer
 ```
 

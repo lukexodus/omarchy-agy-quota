@@ -7,12 +7,20 @@ one small JSON record for the bar widget and keeps a last-good copy, so a
 refresh that fails shows the last known numbers instead of a blank meter.
 
   agy-quota            # JSON, for the widget
+  agy-quota --force    # ignore a reading younger than ten seconds
   agy-quota --text     # aligned lines, for a terminal
   agy-quota --notify   # desktop notification, for a keybinding
+  agy-quota --watch    # punctuation on a refill or a drop under 20%
+
+Concurrent callers (the widget's timer, the watcher, a keybinding) take turns
+through a lock and share one answer, so three pollers never become three CLI
+starts and three token refreshes.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -20,6 +28,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
 
 def agy_binary() -> str:
   chosen = os.environ.get("AGY_QUOTA_BIN")
@@ -33,7 +42,17 @@ def agy_binary() -> str:
 
 # The CLI this reads quota through. `agy usage` handles auth and refresh.
 AGY = agy_binary()
-FETCH_TIMEOUT = 90
+# A reading is a status call plus a CLI start: 5-7s on this machine, and it can
+# sit on a token refresh. The wrapper kills it rather than leave a caller hung.
+WALL_TIMEOUT = 45
+FETCH_TIMEOUT = WALL_TIMEOUT + 15
+# Nothing writes the CLI's own log; pointing it at /dev/null keeps a poll every
+# few minutes from growing a file in the cache forever. Set AGY_QUOTA_LOG to
+# keep one while debugging.
+LOG_TARGET = os.environ.get("AGY_QUOTA_LOG") or "/dev/null"
+# A reading this recent stands in for a probe, so two callers arriving together
+# share one fetch instead of racing. --force skips it.
+FRESH_MS = 10_000
 GLYPH = "\U000f028a"
 LOW_WATERMARK = 0.2
 RESET_JUMP = 0.05
@@ -47,6 +66,10 @@ SHORT_GROUPS = {
   "Gemini Models": "Gemini",
   "Claude and GPT models": "Claude/GPT",
 }
+
+
+class ShapeError(Exception):
+  """agy answered, but not with a quota summary this can read."""
 
 
 def cache_dir() -> Path:
@@ -65,24 +88,37 @@ def fraction(value):
   return round(float(value), 4)
 
 
-def reason(result) -> str:
+def reason_text(result) -> str:
   lines = [line.strip() for line in (result.stderr or "").strip().splitlines() if line.strip()]
   return lines[-1] if lines else f"agy usage exited {result.returncode}"
 
 
+def classify(exc: BaseException) -> tuple[str, str]:
+  """A failure as a machine-readable kind and a line that says what to do."""
+  message = str(exc).lower()
+  if isinstance(exc, ShapeError):
+    return "shape", "agy's answer was not a quota summary; the CLI may have changed."
+  if isinstance(exc, subprocess.TimeoutExpired) or "timed out" in message or "timeout" in message:
+    return "timeout", "agy did not answer in time; the next read tries again."
+  if "not logged" in message or "unauthor" in message or "sign in" in message or " 401" in message:
+    return "signed-out", "Run `agy login`, then the meter reads again."
+  if "certificate" in message or "x509" in message or "tls" in message:
+    return "tls", "A TLS check failed; a proxy or a stale CA bundle causes this."
+  if ("name resolution" in message or "getaddrinfo" in message or "no such host" in message
+      or "network is unreachable" in message or "connection" in message):
+    return "offline", "The quota endpoint could not be reached."
+  return "other", ""
+
+
 def fetch():
-  log = cache_dir() / "agy.log"
-  # --log-file is a top-level flag, so it goes before the subcommand; the
-  # usage subcommand would reject it. It keeps a poll every few minutes from
-  # leaving one cli-*.log per call in ~/.gemini/antigravity-cli/log.
-  result = subprocess.run(
-    [AGY, "--log-file", str(log), "usage", "--json"],
-    capture_output=True,
-    text=True,
-    timeout=FETCH_TIMEOUT,
-  )
+  # `--log-file` is a top-level flag, so it goes before the subcommand; the
+  # usage subcommand would reject it.
+  command = ["timeout", str(WALL_TIMEOUT), AGY, "--log-file", LOG_TARGET, "usage", "--json"]
+  result = subprocess.run(command, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+  if result.returncode == 124:
+    raise subprocess.TimeoutExpired(command, WALL_TIMEOUT)
   if result.returncode != 0:
-    raise RuntimeError(reason(result))
+    raise RuntimeError(reason_text(result))
   return json.loads(result.stdout)
 
 
@@ -108,7 +144,7 @@ def normalize(payload) -> list:
   return groups
 
 
-def record(ok: bool, groups: list, fetched_at: int, error: str = "") -> dict:
+def record(ok: bool, groups: list, fetched_at: int, error: str = "", reason: str = "", hint: str = "") -> dict:
   tightest = None
   for group in groups:
     for bucket in group["buckets"]:
@@ -121,6 +157,8 @@ def record(ok: bool, groups: list, fetched_at: int, error: str = "") -> dict:
     "groups": groups,
     "tightest": tightest,
     "error": error,
+    "reason": reason,
+    "hint": hint,
   }
 
 
@@ -140,22 +178,63 @@ def write_last(rec: dict) -> None:
   os.replace(tmp, path)
 
 
-def current() -> dict:
+@contextlib.contextmanager
+def fetch_lock(wait_seconds: int = 60):
+  """One fetch at a time across every process that wants a reading."""
+  handle = open(cache_dir() / "fetch.lock", "w")
+  deadline = time.monotonic() + wait_seconds
+  locked = False
   try:
-    groups = normalize(fetch())
-    if not groups:
-      raise RuntimeError("agy usage sent no quota groups")
-    rec = record(True, groups, int(time.time() * 1000))
-    write_last(rec)
-    return rec
-  except Exception as exc:
+    while True:
+      try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+        break
+      except BlockingIOError:
+        if time.monotonic() >= deadline:
+          break
+        time.sleep(0.2)
+    yield locked
+  finally:
+    if locked:
+      fcntl.flock(handle, fcntl.LOCK_UN)
+    handle.close()
+
+
+def age_ms(rec: dict) -> float:
+  fetched_at = rec.get("fetchedAt") if isinstance(rec, dict) else None
+  if not isinstance(fetched_at, (int, float)) or fetched_at <= 0:
+    return float("inf")
+  return time.time() * 1000 - fetched_at
+
+
+def current(force: bool = False) -> dict:
+  with fetch_lock() as locked:
+    if not locked:
+      # Another process is mid-fetch; its answer is about to land.
+      last = read_last()
+      if isinstance(last, dict) and last.get("groups"):
+        busy = dict(last)
+        busy.update({"ok": False, "reason": "busy", "error": "another read is still running", "hint": ""})
+        return busy
+      return record(False, [], 0, "another read is still running", "busy")
     last = read_last()
-    if isinstance(last, dict) and last.get("groups"):
-      last = dict(last)
-      last["ok"] = False
-      last["error"] = str(exc)
+    if not force and isinstance(last, dict) and last.get("ok") and age_ms(last) < FRESH_MS:
       return last
-    return record(False, [], 0, str(exc))
+    try:
+      groups = normalize(fetch())
+      if not groups:
+        raise ShapeError("agy usage sent no quota groups")
+      rec = record(True, groups, int(time.time() * 1000))
+      write_last(rec)
+      return rec
+    except Exception as exc:
+      reason, hint = classify(exc)
+      if isinstance(last, dict) and last.get("groups"):
+        stale = dict(last)
+        stale.update({"ok": False, "reason": reason, "error": str(exc), "hint": hint})
+        return stale
+      return record(False, [], 0, str(exc), reason, hint)
 
 
 def percent(value) -> str:
@@ -195,6 +274,9 @@ def text(rec: dict) -> str:
     lines.append(f"quota unavailable: {rec.get('error') or 'no answer'}")
   elif not rec.get("ok"):
     lines.append(f"(last known - {rec.get('error') or 'refresh failed'})")
+  hint = str(rec.get("hint") or "")
+  if hint:
+    lines.append(hint)
   return "\n".join(lines)
 
 
@@ -246,6 +328,10 @@ def watch() -> int:
   rec = current()
   if not rec.get("groups"):
     return 1
+  if not rec.get("ok"):
+    # A failed read leaves the state file alone: the next run compares against
+    # a real reading rather than inventing a jump out of a stale one.
+    return 1
   state = read_watch()
   seen = state.get("buckets") if isinstance(state.get("buckets"), dict) else {}
   flagged = state.get("low") if isinstance(state.get("low"), dict) else {}
@@ -290,7 +376,7 @@ def main() -> int:
   args = set(sys.argv[1:])
   if "--watch" in args:
     return watch()
-  rec = current()
+  rec = current(force="--force" in args)
   if "--text" in args:
     print(text(rec))
   elif "--notify" in args:

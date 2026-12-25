@@ -20,6 +20,9 @@ BarWidget {
   // works the same in the tray drawer as on the bar.
   property bool paused: false
   readonly property string cacheDir: (Quickshell.env("XDG_CACHE_HOME") || ((Quickshell.env("HOME") || "") + "/.cache")) + "/agy-quota"
+  // The switch is user state, not cache: a cleaner wiping ~/.cache must not
+  // switch the meter back on behind your back.
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")) + "/agy-quota"
   readonly property string toggleHelper: binDir + "/agy-quota-widget"
 
   // The last record ~/.local/bin/agy-quota printed. Empty `groups` before the
@@ -29,7 +32,10 @@ BarWidget {
   property bool answered: false
   property bool failed: false
   property string failure: ""
+  property string hint: ""
   property bool refreshing: false
+  // The last attempt was killed by the watchdog rather than answered.
+  property bool stalled: false
   property bool popupOpen: false
   // Time as the widget last looked at it. The popup's countdowns read this
   // rather than Date.now(), so they tick while it is open.
@@ -126,7 +132,8 @@ BarWidget {
     for (var i = 0; i < rows.length; i++) {
       parts.push(rows[i].title + " " + percentOf(rows[i].remaining) + " " + strings.t("widget.left"))
     }
-    if (failed) parts.push(strings.t("widget.stale"))
+    if (failed) parts.push(strings.t("widget.staleAge").arg(root.age(root.fetchedAtMs, Date.now())))
+    if (failed && hint) parts.push(hint)
     return parts.join("   \u00b7   ")
   }
 
@@ -143,21 +150,53 @@ BarWidget {
     if (!parsed || typeof parsed !== "object") {
       failed = true
       failure = strings.t("widget.unreadable")
+      hint = strings.t("widget.unreadableHint")
       refreshing = false
+      watchdog.stop()
       return
     }
     groups = Array.isArray(parsed.groups) ? parsed.groups : []
     failed = !parsed.ok
     failure = String(parsed.error || "")
+    hint = String(parsed.hint || "")
     fetchedAtMs = Number(parsed.fetchedAt) || 0
     answered = groups.length > 0
     refreshing = false
+    stalled = false
+    watchdog.stop()
   }
 
-  function refresh() {
+  // force skips the reader's ten-second freshness window, so a right-click is
+  // a real probe rather than a repeat of the last answer.
+  function refresh(force) {
     if (helperProc.running) return
+    helperProc.command = ["bash", "-lc", helperPath(force)]
     refreshing = true
+    stalled = false
     helperProc.running = true
+    watchdog.restart()
+  }
+
+  function helperPath(force) {
+    return helper + (force ? " --json --force" : " --json")
+  }
+
+  // The reader gives up on `agy` after 45s; this is the widget's own patience
+  // with the wrapper, so a wedged shell or a killed process still frees the
+  // timer instead of leaving the meter frozen on one reading.
+  Timer {
+    id: watchdog
+    interval: 70000
+    repeat: false
+    onTriggered: {
+      if (helperProc.running) {
+        helperProc.running = false
+        root.failed = true
+        root.hint = strings.t("widget.timedOut")
+      }
+      root.refreshing = false
+      root.stalled = true
+    }
   }
 
   function close() {
@@ -196,7 +235,7 @@ BarWidget {
   // without a shell restart, and the choice survives one.
   FileView {
     id: pausedFile
-    path: root.cacheDir + "/paused"
+    path: root.stateDir + "/paused"
     watchChanges: true
     // Absent means switched on, which is not a problem worth logging.
     printErrors: false
@@ -245,14 +284,17 @@ BarWidget {
     bar: root.bar
     text: root.label
     active: root.low && root.answered
+    // Dimmed rather than blank: the number is real, just older than the timer
+    // wanted it to be.
+    dimmed: root.failed && root.answered
     tooltipText: root.tooltip
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        root.refresh()
+        root.refresh(true)
         return
       }
       root.popupOpen = !root.popupOpen
-      if (root.popupOpen) root.refresh()
+      if (root.popupOpen) root.refresh(true)
     }
   }
 
@@ -357,7 +399,7 @@ BarWidget {
         width: parent.width
         wrapMode: Text.WordWrap
         text: root.failed
-          ? strings.t("popup.stale")
+          ? (strings.t("popup.stale") + (root.hint ? "\n" + root.hint : ""))
           : strings.t("popup.updated").arg(root.age(root.fetchedAtMs, root.nowMs))
         color: root.failed ? Commons.Color.urgent : Commons.Color.popups.text
         opacity: root.failed ? 1 : 0.55
@@ -367,10 +409,10 @@ BarWidget {
 
       Item {
         width: column.width
-        height: Math.max(hint.implicitHeight, turnOff.implicitHeight)
+        height: Math.max(hintLabel.implicitHeight, turnOff.implicitHeight)
 
         Text {
-          id: hint
+          id: hintLabel
           textFormat: Text.PlainText
           text: strings.t("popup.hint")
           color: Commons.Color.popups.text

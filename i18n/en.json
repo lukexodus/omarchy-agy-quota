@@ -8,7 +8,7 @@
   "widget.failed": "quota unavailable",
   "popup.title": "Antigravity quota",
   "popup.updated": "updated %1",
-  "popup.stale": "The refresh failed, so these are the last known numbers.",
+  "popup.stale": "The last refresh failed, so these are the last known numbers.",
   "popup.loading": "Waiting for the first reading.",
   "popup.hint": "Right-click the icon to read again.",
   "age.now": "just now",
@@ -19,5 +19,8 @@
   "reset.minutes": "%1m",
   "reset.hours": "%1h %2m",
   "reset.days": "%1d %2h",
-  "popup.turnOff": "Turn off"
+  "popup.turnOff": "Turn off",
+  "widget.staleAge": "reading is %1 old",
+  "widget.timedOut": "agy did not answer; the next read tries again",
+  "widget.unreadableHint": "The reader printed something that is not a quota record."
 }
