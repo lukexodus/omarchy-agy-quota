@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "lukexodus.agy-quota",
   "name": "Antigravity quota",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "lukexodus",
-  "description": "Live Antigravity (agy) quota in the bar: weekly and 5-hour meters read from `agy usage`, with no agent turn and nothing off the quota",
+  "description": "Live Antigravity (agy) quota in the bar: weekly and 5-hour meters read from `agy usage`, with drain rate, time to empty and refill provenance, and no agent turn off the quota",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Antigravity quota",
-    "description": "Weekly and 5-hour Antigravity quota at a glance, with every limit and its reset time on click",
+    "description": "Weekly and 5-hour Antigravity quota at a glance, with every limit, its reset time, how fast it is draining, and how long it lasts",
     "category": "AI",
     "aliases": [
       "agy",
@@ -23,7 +23,10 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshIntervalSec": 300
+      "refreshIntervalSec": 300,
+      "metric": "Weekly",
+      "hideAbove": 0,
+      "refreshOnActivity": true
     },
     "schema": [
       {
@@ -35,6 +38,35 @@
         "step": 30,
         "defaultValue": 300,
         "description": "How often `agy usage` is asked. It reads Google's quota endpoint directly: no agent turn, and nothing comes off the quota."
+      },
+      {
+        "key": "metric",
+        "type": "enum",
+        "label": "Bar metric",
+        "options": [
+          "Weekly",
+          "5-hour",
+          "Lowest"
+        ],
+        "defaultValue": "Weekly",
+        "description": "Which meter the bar prints. Weekly is the one that runs out first; Lowest follows whichever limit is tightest right now."
+      },
+      {
+        "key": "hideAbove",
+        "type": "integer",
+        "label": "Hide the number above (%)",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "defaultValue": 0,
+        "description": "Above this much remaining, the bar keeps only the glyph and drops the percentage. 0 always shows the number."
+      },
+      {
+        "key": "refreshOnActivity",
+        "type": "boolean",
+        "label": "Refresh when an agent session ends",
+        "defaultValue": true,
+        "description": "Check agy's own history file every two minutes and read the quota again when it changed, so the meter is current after a session without polling `agy` more often."
       }
     ]
   },

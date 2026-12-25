@@ -53,6 +53,17 @@ LOG_TARGET = os.environ.get("AGY_QUOTA_LOG") or "/dev/null"
 # A reading this recent stands in for a probe, so two callers arriving together
 # share one fetch instead of racing. --force skips it.
 FRESH_MS = 10_000
+# The sample series behind the pace estimate and the card's sparkline.
+HISTORY_KEEP_MS = 8 * 24 * 3600 * 1000
+HISTORY_MAX = 3000
+SAMPLE_MIN_GAP_MS = 60_000
+PACE_WINDOW_MS = 24 * 3600 * 1000
+PACE_MIN_SAMPLES = 3
+PACE_MIN_SPAN_MS = 20 * 60 * 1000
+SERIES_WINDOW_MS = 48 * 3600 * 1000
+SERIES_MAX_POINTS = 48
+# A meter that moved up this much was refilled, not spent.
+REFILL_JUMP = 0.02
 GLYPH = "\U000f028a"
 LOW_WATERMARK = 0.2
 RESET_JUMP = 0.05
@@ -70,6 +81,10 @@ SHORT_GROUPS = {
 
 class ShapeError(Exception):
   """agy answered, but not with a quota summary this can read."""
+
+
+def now_ms() -> int:
+  return int(time.time() * 1000)
 
 
 def cache_dir() -> Path:
@@ -144,6 +159,161 @@ def normalize(payload) -> list:
   return groups
 
 
+def history_path() -> Path:
+  return cache_dir() / "history.json"
+
+
+def read_history() -> dict:
+  try:
+    with open(history_path(), encoding="utf-8") as handle:
+      history = json.load(handle)
+  except Exception:
+    return {"samples": [], "refill": None}
+  if not isinstance(history, dict):
+    return {"samples": [], "refill": None}
+  if not isinstance(history.get("samples"), list):
+    history["samples"] = []
+  return history
+
+
+def write_history(history: dict) -> None:
+  path = history_path()
+  tmp = path.with_suffix(".tmp")
+  with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(history, handle)
+  os.replace(tmp, path)
+
+
+def sample_of(rec: dict) -> dict:
+  buckets, resets = {}, {}
+  for group in rec.get("groups") or []:
+    for bucket in group.get("buckets") or []:
+      key = bucket.get("id") or ""
+      value = bucket.get("remaining")
+      if not key or value is None:
+        continue
+      buckets[key] = value
+      if bucket.get("resetsAt"):
+        resets[key] = str(bucket["resetsAt"])
+  return {"t": rec.get("fetchedAt"), "b": buckets, "r": resets}
+
+
+def detect_refill(history: dict, rec: dict):
+  """A meter that moved up since the last sample was refilled. Whether its
+  deadline moved too says which kind: a new week, or a reset that left the
+  clock alone (a banked or holiday reset)."""
+  samples = history.get("samples") or []
+  if not samples:
+    return history.get("refill")
+  last = samples[-1] if isinstance(samples[-1], dict) else {}
+  before_buckets = last.get("b") if isinstance(last.get("b"), dict) else {}
+  before_resets = last.get("r") if isinstance(last.get("r"), dict) else {}
+  jumps = []
+  for group in rec.get("groups") or []:
+    for bucket in group.get("buckets") or []:
+      key = bucket.get("id") or ""
+      now, was = bucket.get("remaining"), before_buckets.get(key)
+      if not key or now is None or was is None:
+        continue
+      if now - was > REFILL_JUMP:
+        old_reset = str(before_resets.get(key) or "")
+        new_reset = str(bucket.get("resetsAt") or "")
+        jumps.append({
+          "id": key,
+          "label": f'{group.get("name", "")} {bucket.get("label", "")}'.strip(),
+          "movedDeadline": bool(old_reset and new_reset and old_reset != new_reset),
+        })
+  if jumps:
+    history["refill"] = {"at": rec.get("fetchedAt"), "buckets": jumps}
+  return history.get("refill")
+
+
+def pace_for(samples: list, bucket_id: str):
+  """Least-squares drain rate for one bucket since its current window began.
+
+  Returns fractions per hour (negative while draining), and how long the meter
+  lasts at that rate — the one number `/usage` never gives you. A window that
+  was refilled mid-series restarts the fit, so an old week cannot flatten it."""
+  points = []
+  for sample in samples:
+    buckets = sample.get("b") if isinstance(sample, dict) else None
+    if not isinstance(buckets, dict) or bucket_id not in buckets:
+      continue
+    value = buckets[bucket_id]
+    moment = sample.get("t")
+    if isinstance(value, (int, float)) and isinstance(moment, (int, float)):
+      points.append((float(moment), float(value)))
+  if len(points) < 2:
+    return None
+  start = 0
+  for i in range(1, len(points)):
+    if points[i][1] - points[i - 1][1] > REFILL_JUMP:
+      start = i
+  points = points[start:]
+  if len(points) < PACE_MIN_SAMPLES:
+    return None
+  span = points[-1][0] - points[0][0]
+  if span < PACE_MIN_SPAN_MS:
+    return None
+  origin = points[0][0]
+  xs = [(moment - origin) / 3_600_000.0 for moment, _ in points]
+  ys = [value for _, value in points]
+  count = len(xs)
+  mean_x = sum(xs) / count
+  mean_y = sum(ys) / count
+  spread = sum((x - mean_x) ** 2 for x in xs)
+  if spread <= 0:
+    return None
+  slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread
+  latest = ys[-1]
+  empty_in = None
+  if slope < -0.005 and latest > 0:
+    empty_in = int(latest / -slope * 3_600_000)
+  return {
+    "perHour": round(slope, 4),
+    "latest": round(latest, 4),
+    "emptyInMs": empty_in,
+    "samples": count,
+    "spanMs": int(span),
+    "sinceMs": int(origin),
+  }
+
+
+def series_for(samples: list, bucket_id: str, now: int):
+  points = []
+  for sample in samples:
+    buckets = sample.get("b") if isinstance(sample, dict) else None
+    if not isinstance(buckets, dict) or bucket_id not in buckets:
+      continue
+    value, moment = buckets[bucket_id], sample.get("t")
+    if isinstance(value, (int, float)) and isinstance(moment, (int, float)):
+      if now - moment <= SERIES_WINDOW_MS:
+        points.append([int(moment), round(float(value), 4)])
+  if len(points) > SERIES_MAX_POINTS:
+    step = len(points) / SERIES_MAX_POINTS
+    points = [points[int(i * step)] for i in range(SERIES_MAX_POINTS)]
+  return points
+
+
+def append_sample(history: dict, rec: dict) -> None:
+  samples = history.get("samples") or []
+  sample = sample_of(rec)
+  if not sample["b"]:
+    return
+  last = samples[-1] if samples and isinstance(samples[-1], dict) else None
+  if last and isinstance(last.get("b"), dict):
+    moved = any(sample["b"].get(k, 0) - v > REFILL_JUMP for k, v in last["b"].items() if k in sample["b"])
+    fresh_enough = (sample["t"] or 0) - (last.get("t") or 0) >= SAMPLE_MIN_GAP_MS
+    if not moved and not fresh_enough:
+      return
+  samples.append(sample)
+  cutoff = (rec.get("fetchedAt") or 0) - HISTORY_KEEP_MS
+  samples = [s for s in samples if isinstance(s, dict) and (s.get("t") or 0) >= cutoff]
+  if len(samples) > HISTORY_MAX:
+    samples = samples[-HISTORY_MAX:]
+  history["samples"] = samples
+
+
 def record(ok: bool, groups: list, fetched_at: int, error: str = "", reason: str = "", hint: str = "") -> dict:
   tightest = None
   for group in groups:
@@ -208,6 +378,83 @@ def age_ms(rec: dict) -> float:
   return time.time() * 1000 - fetched_at
 
 
+def enrich(rec: dict) -> None:
+  """Attach what only the series can tell you: drain rate, time to empty, the
+  sparkline points, and the last refill we saw happen."""
+  try:
+    history = read_history()
+    refill = detect_refill(history, rec)
+    append_sample(history, rec)
+    write_history(history)
+    samples = history.get("samples") or []
+    now = rec.get("fetchedAt") or 0
+    for group in rec.get("groups") or []:
+      for bucket in group.get("buckets") or []:
+        key = bucket.get("id") or ""
+        if not key:
+          continue
+        bucket["pace"] = pace_for(samples, key)
+        bucket["series"] = series_for(samples, key, now)
+    rec["refill"] = refill
+  except Exception:
+    # History is a nicety. A broken or unwritable file must never fail a read.
+    pass
+
+
+def span(ms: int) -> str:
+  minutes = max(0, int((ms or 0) // 60_000))
+  days, hours, mins = minutes // 1440, (minutes % 1440) // 60, minutes % 60
+  if days:
+    return f"{days}d {hours}h"
+  if hours:
+    return f"{hours}h {mins}m"
+  return f"{mins}m"
+
+
+def ago(ms: int) -> str:
+  minutes = max(0, int((ms or 0) // 60_000))
+  if minutes < 2:
+    return "just now"
+  if minutes < 90:
+    return f"{minutes}m ago"
+  if minutes < 2880:
+    return f"{minutes // 60}h ago"
+  return f"{minutes // 1440}d ago"
+
+
+def pace_note(pace) -> str:
+  if not isinstance(pace, dict) or pace.get("perHour") is None:
+    return ""
+  if pace.get("latest") is not None and pace["latest"] <= 0:
+    return "empty"
+  per_hour = pace["perHour"]
+  if per_hour > -0.005:
+    return "holding"
+  rate = abs(per_hour) * 100
+  label = f"{rate:.1f}%/h" if rate < 10 else f"{rate:.0f}%/h"
+  empty_in = pace.get("emptyInMs")
+  if empty_in:
+    label += f", empty in {span(empty_in)}"
+  return label
+
+
+def refill_note(refill) -> str:
+  if not isinstance(refill, dict) or not refill.get("buckets"):
+    return ""
+  age = now_ms() - int(refill.get("at") or 0)
+  if age > 3 * 24 * 3600 * 1000:
+    return ""
+  parts = []
+  for item in refill["buckets"]:
+    if not isinstance(item, dict):
+      continue
+    label = item.get("label") or item.get("id") or "a meter"
+    parts.append(f"{label} ({'new window' if item.get('movedDeadline') else 'deadline unchanged'})")
+  if not parts:
+    return ""
+  return f"refilled {ago(age)}: " + "; ".join(parts)
+
+
 def current(force: bool = False) -> dict:
   with fetch_lock() as locked:
     if not locked:
@@ -225,7 +472,8 @@ def current(force: bool = False) -> dict:
       groups = normalize(fetch())
       if not groups:
         raise ShapeError("agy usage sent no quota groups")
-      rec = record(True, groups, int(time.time() * 1000))
+      rec = record(True, groups, now_ms())
+      enrich(rec)
       write_last(rec)
       return rec
     except Exception as exc:
@@ -269,6 +517,9 @@ def text(rec: dict) -> str:
       line = f"{name:<34} {percent(bucket.get('remaining')):>5} left"
       if reset:
         line += f"   resets in {reset}"
+      note = pace_note(bucket.get("pace"))
+      if note:
+        line += f"   {note}"
       lines.append(line)
   if not lines:
     lines.append(f"quota unavailable: {rec.get('error') or 'no answer'}")
@@ -277,6 +528,9 @@ def text(rec: dict) -> str:
   hint = str(rec.get("hint") or "")
   if hint:
     lines.append(hint)
+  refill = refill_note(rec.get("refill"))
+  if refill:
+    lines.append(refill)
   return "\n".join(lines)
 
 

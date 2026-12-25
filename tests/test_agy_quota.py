@@ -1,0 +1,326 @@
+"""Tests for the agy-quota reader and the numbers it hands the widget.
+
+Run with: python3 -m pytest tests
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "bin" / "agy-quota"
+HOUR = 3_600_000
+
+
+@pytest.fixture()
+def quota(tmp_path, monkeypatch):
+  """The reader imported as a module, writing into a throwaway cache."""
+  monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+  loader = importlib.machinery.SourceFileLoader("agy_quota_under_test", str(HELPER))
+  spec = importlib.util.spec_from_loader(loader.name, loader)
+  module = importlib.util.module_from_spec(spec)
+  loader.exec_module(module)
+  return module
+
+
+def payload(weekly=0.5, five=0.3, reset="2026-01-02T00:00:00Z"):
+  return {"command": {"data": {"groups": [
+    {"name": "Gemini", "buckets": [
+      {"id": "gemini-weekly", "name": "Weekly", "remaining_fraction": weekly, "reset_time": reset},
+      {"id": "gemini-5h", "name": "5-hour", "remaining_fraction": five, "reset_time": reset},
+    ]},
+  ]}}}
+
+
+def rec_at(quota, when, weekly=0.5, five=0.3, reset="2026-01-02T00:00:00Z"):
+  return quota.record(True, quota.normalize(payload(weekly, five, reset)), when)
+
+
+def sample(when, weekly, five=0.3, reset="2026-01-02T00:00:00Z"):
+  return {"t": when, "b": {"gemini-weekly": weekly, "gemini-5h": five},
+          "r": {"gemini-weekly": reset, "gemini-5h": reset}}
+
+
+def test_fraction_only_trusts_real_fractions(quota):
+  assert quota.fraction(0.7442) == 0.7442
+  assert quota.fraction(0) == 0
+  assert quota.fraction(1) == 1
+  for junk in (True, False, None, "0.5", 1.5, -0.1, float("nan"), float("inf")):
+    assert quota.fraction(junk) is None, junk
+
+
+def test_normalize_reads_every_group_and_bucket(quota):
+  groups = quota.normalize(payload(0.74, 0.01))
+  assert [group["name"] for group in groups] == ["Gemini"]
+  buckets = groups[0]["buckets"]
+  assert [bucket["id"] for bucket in buckets] == ["gemini-weekly", "gemini-5h"]
+  assert buckets[0]["remaining"] == 0.74
+  assert buckets[0]["resetsAt"] == "2026-01-02T00:00:00Z"
+
+
+def test_normalize_keeps_unknown_names_and_survives_junk(quota):
+  groups = quota.normalize({"command": {"data": {"groups": [
+    {"name": "Mystery", "buckets": [
+      {"id": "odd-one", "name": "Something new", "remaining_fraction": None},
+      "not a bucket",
+    ]},
+    "not a group",
+  ]}}})
+  assert len(groups) == 1
+  bucket = groups[0]["buckets"][0]
+  assert bucket["label"] == "Something new"
+  assert bucket["remaining"] is None
+
+
+def test_normalize_of_an_empty_answer_is_empty(quota):
+  assert quota.normalize({}) == []
+  assert quota.normalize({"command": {"data": {}}}) == []
+
+
+def test_classify_names_the_failure(quota):
+  cases = [
+    (quota.ShapeError("nope"), "shape"),
+    (subprocess.TimeoutExpired(["agy"], 45), "timeout"),
+    (RuntimeError("agy: not logged in"), "signed-out"),
+    (RuntimeError("certificate verify failed"), "tls"),
+    (RuntimeError("Name resolution failure"), "offline"),
+    (RuntimeError("something else entirely"), "other"),
+  ]
+  for error, expected in cases:
+    reason, hint = quota.classify(error)
+    assert reason == expected, error
+    if expected != "other":
+      assert hint, expected
+
+
+def test_fresh_reading_is_reused_without_a_second_probe(quota, monkeypatch):
+  calls = []
+
+  def fake_fetch():
+    calls.append(1)
+    return payload()
+
+  monkeypatch.setattr(quota, "fetch", fake_fetch)
+  first = quota.current()
+  assert first["ok"] is True and len(calls) == 1
+  # A second caller inside the freshness window shares the first answer.
+  assert quota.current() == first
+  assert len(calls) == 1
+  assert quota.current(force=True)["ok"] is True
+  assert len(calls) == 2
+
+
+def test_a_failed_read_keeps_the_last_numbers(quota, monkeypatch):
+  monkeypatch.setattr(quota, "fetch", lambda: payload())
+  quota.current()
+
+  def offline():
+    raise RuntimeError("Name resolution failure")
+
+  monkeypatch.setattr(quota, "fetch", offline)
+  rec = quota.current(force=True)
+  assert rec["ok"] is False
+  assert rec["reason"] == "offline"
+  assert rec["groups"], "the last known numbers stay on the bar"
+  assert rec["hint"]
+
+
+def test_a_first_read_that_fails_says_so(quota, monkeypatch):
+  monkeypatch.setattr(quota, "fetch", lambda: (_ for _ in ()).throw(RuntimeError("nope")))
+  rec = quota.current()
+  assert rec["ok"] is False and rec["groups"] == [] and rec["error"]
+
+
+def test_history_throttles_repeats_but_never_a_refill(quota):
+  history = {"samples": [], "refill": None}
+  quota.append_sample(history, rec_at(quota, 1_000_000, weekly=0.5))
+  assert len(history["samples"]) == 1
+  # Ten seconds later, same numbers: not worth a sample.
+  quota.append_sample(history, rec_at(quota, 1_010_000, weekly=0.5))
+  assert len(history["samples"]) == 1
+  # A meter moving up is always worth keeping, even inside the gap.
+  quota.append_sample(history, rec_at(quota, 1_020_000, weekly=0.9))
+  assert len(history["samples"]) == 2
+  # An ordinary drop after the gap is kept too.
+  quota.append_sample(history, rec_at(quota, 1_090_000, weekly=0.85))
+  assert len(history["samples"]) == 3
+
+
+def test_history_keeps_its_window_and_cap(quota):
+  history = {"samples": [sample(0, 0.5)] * 5, "refill": None}
+  quota.append_sample(history, rec_at(quota, 1000))
+  # Everything older than the keep window falls off.
+  assert all(entry["t"] >= 1000 - quota.HISTORY_KEEP_MS for entry in history["samples"])
+  assert len(history["samples"]) <= quota.HISTORY_MAX
+
+
+def test_read_history_survives_a_broken_file(quota):
+  quota.cache_dir()
+  quota.history_path().write_text("{not json", encoding="utf-8")
+  assert quota.read_history() == {"samples": [], "refill": None}
+  quota.history_path().write_text('["not", "an", "object"]', encoding="utf-8")
+  assert quota.read_history()["samples"] == []
+
+
+def test_pace_measures_the_drain_and_the_runway(quota):
+  # 90% -> 50% across eight hours is five points an hour, so the fifty points
+  # left at the end last ten more.
+  samples = [sample(i * HOUR, 0.9 - 0.05 * i) for i in range(9)]
+  pace = quota.pace_for(samples, "gemini-weekly")
+  assert pace is not None
+  assert pace["perHour"] == pytest.approx(-0.05, abs=0.002)
+  assert pace["emptyInMs"] == pytest.approx(10 * HOUR, rel=0.05)
+  assert pace["samples"] == 9
+
+
+def test_pace_is_silent_until_it_has_enough_to_say(quota):
+  assert quota.pace_for([], "gemini-weekly") is None
+  assert quota.pace_for([sample(0, 0.5), sample(HOUR, 0.4)], "gemini-weekly") is None
+  # Three samples, but inside a few minutes: too short a span to trust.
+  close = [sample(i * 60_000, 0.5 - 0.01 * i) for i in range(3)]
+  assert quota.pace_for(close, "gemini-weekly") is None
+
+
+def test_pace_restarts_the_fit_after_a_refill(quota):
+  drained = [sample(i * HOUR, 0.9 - 0.1 * i) for i in range(6)]
+  refilled = [sample(6 * HOUR, 0.95), sample(7 * HOUR, 0.93), sample(8 * HOUR, 0.91)]
+  pace = quota.pace_for(drained + refilled, "gemini-weekly")
+  assert pace is not None
+  # Only the window after the refill counts, so the rate is 2 points an hour.
+  assert pace["perHour"] == pytest.approx(-0.02, abs=0.002)
+  assert pace["sinceMs"] == 6 * HOUR
+
+
+def test_pace_of_a_flat_meter_has_no_runway(quota):
+  flat = [sample(i * HOUR, 0.5) for i in range(5)]
+  pace = quota.pace_for(flat, "gemini-weekly")
+  assert pace["emptyInMs"] is None
+  assert pace["perHour"] == 0
+
+
+def test_pace_needs_the_bucket_to_be_there(quota):
+  assert quota.pace_for([{"t": 0, "b": {}}, {"t": HOUR, "b": {}}, {"t": 2 * HOUR, "b": {}}], "gemini-weekly") is None
+
+
+def test_series_keeps_two_days_and_caps_the_points(quota):
+  now = 100 * HOUR
+  samples = [sample(now - i * HOUR, 0.5) for i in range(60)]
+  series = quota.series_for(samples, "gemini-weekly", now)
+  assert len(series) <= quota.SERIES_MAX_POINTS
+  assert min(point[0] for point in series) >= now - quota.SERIES_WINDOW_MS
+  assert all(len(point) == 2 for point in series)
+
+
+def test_refill_without_moving_the_deadline(quota):
+  history = {"samples": [sample(0, 0.1)], "refill": None}
+  rec = rec_at(quota, HOUR, weekly=0.9, reset="2026-01-02T00:00:00Z")
+  found = quota.detect_refill(history, rec)
+  assert found["at"] == HOUR
+  assert found["buckets"][0]["id"] == "gemini-weekly"
+  assert found["buckets"][0]["movedDeadline"] is False
+  assert found["buckets"][0]["label"] == "Gemini Weekly"
+
+
+def test_refill_that_opens_a_new_window(quota):
+  history = {"samples": [sample(0, 0.1, reset="2026-01-02T00:00:00Z")], "refill": None}
+  rec = rec_at(quota, HOUR, weekly=0.9, reset="2026-01-09T00:00:00Z")
+  found = quota.detect_refill(history, rec)
+  assert found["buckets"][0]["movedDeadline"] is True
+
+
+def test_no_jump_means_no_refill(quota):
+  history = {"samples": [sample(0, 0.5)], "refill": None}
+  assert quota.detect_refill(history, rec_at(quota, HOUR, weekly=0.4)) is None
+
+
+def test_pace_note_words(quota):
+  assert quota.pace_note({"perHour": -0.05, "latest": 0.4, "emptyInMs": 8 * HOUR}) == "5.0%/h, empty in 8h 0m"
+  assert quota.pace_note({"perHour": -0.12, "latest": 0.5, "emptyInMs": HOUR}) == "12%/h, empty in 1h 0m"
+  assert quota.pace_note({"perHour": 0.0, "latest": 0.5}) == "holding"
+  assert quota.pace_note({"perHour": 0.0, "latest": 0}) == "empty"
+  assert quota.pace_note(None) == ""
+
+
+def test_text_reports_pace_and_refill_provenance(quota):
+  rec = rec_at(quota, quota.now_ms(), weekly=0.5)
+  bucket = rec["groups"][0]["buckets"][0]
+  bucket["pace"] = {"perHour": -0.05, "latest": 0.5, "emptyInMs": 10 * HOUR}
+  rec["refill"] = {"at": quota.now_ms() - HOUR, "buckets": [
+    {"id": "gemini-weekly", "label": "Gemini Weekly", "movedDeadline": False}]}
+  printed = quota.text(rec)
+  assert "50% left" in printed
+  assert "5.0%/h, empty in 10h 0m" in printed
+  assert "deadline unchanged" in printed
+
+
+def test_watch_is_quiet_until_something_happens(quota, monkeypatch):
+  spoken = []
+  monkeypatch.setattr(quota, "send", lambda head, body, urgency="normal": spoken.append((head, body)))
+  readings = [
+    rec_at(quota, 1, weekly=0.5),
+    rec_at(quota, 2, weekly=0.15),
+    rec_at(quota, 3, weekly=0.12),
+    rec_at(quota, 4, weekly=0.9),
+  ]
+  monkeypatch.setattr(quota, "current", lambda force=False: readings.pop(0))
+
+  assert quota.watch() == 0 and spoken == [], "the first run only learns the numbers"
+  assert quota.watch() == 0 and len(spoken) == 1, "crossing under 20% speaks once"
+  assert "under 20%" in spoken[0][0]
+  assert quota.watch() == 0 and len(spoken) == 1, "staying low does not repeat"
+  assert quota.watch() == 0 and len(spoken) == 2
+  assert "refilled" in spoken[1][0]
+
+
+def test_watch_says_nothing_when_the_read_failed(quota, monkeypatch):
+  spoken = []
+  monkeypatch.setattr(quota, "send", lambda head, body, urgency="normal": spoken.append(head))
+  monkeypatch.setattr(quota, "current", lambda force=False: quota.record(False, [], 0, "nope", "offline"))
+  assert quota.watch() == 1
+  assert spoken == []
+
+
+def test_cli_prints_json_even_when_agy_fails(tmp_path):
+  env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "AGY_QUOTA_BIN": "/bin/false"}
+  result = subprocess.run([sys.executable, str(HELPER), "--json", "--force"],
+                          capture_output=True, text=True, env=env, timeout=120)
+  rec = json.loads(result.stdout)
+  assert rec["ok"] is False
+  assert rec["groups"] == []
+  assert rec["error"]
+  assert result.returncode == 1
+
+
+def test_cli_text_mode_still_explains_itself(tmp_path):
+  env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "AGY_QUOTA_BIN": "/bin/false"}
+  result = subprocess.run([sys.executable, str(HELPER), "--text", "--force"],
+                          capture_output=True, text=True, env=env, timeout=120)
+  assert "quota unavailable" in result.stdout
+
+
+def test_every_string_the_widget_asks_for_exists():
+  qml = (ROOT / "BarWidget.qml").read_text(encoding="utf-8")
+  keys = set(re.findall(r'strings\.t\("([^"]+)"\)', qml))
+  table = json.loads((ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+  missing = sorted(key for key in keys if key not in table)
+  assert not missing, missing
+
+
+def test_manifest_agrees_with_the_files_beside_it():
+  manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+  assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
+  assert (ROOT / manifest["entryPoints"]["barWidget"]).exists()
+  assert (ROOT / "i18n" / "en.json").exists()
+  schema = manifest["barWidget"]["schema"]
+  keys = {item["key"] for item in schema}
+  assert set(manifest["barWidget"]["defaults"]) == keys
+  for item in schema:
+    if item["type"] == "enum":
+      assert item["defaultValue"] in item["options"], item["key"]

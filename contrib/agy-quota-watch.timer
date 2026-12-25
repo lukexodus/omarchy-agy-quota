@@ -1,0 +1,13 @@
+# Checks the quota four to six times an hour and only speaks when a weekly
+# meter refilled or a limit fell under 20%. Enable with:
+#   systemctl --user daemon-reload && systemctl --user enable --now agy-quota-watch.timer
+[Unit]
+Description=Check Antigravity quota every ten minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -12,6 +12,10 @@ One bar label with the weekly Gemini meter, and a card with every limit window i
 - **Gemini · Weekly** and **Gemini · 5-hour** — the group `agy` shares across its Gemini models
 - **Claude/GPT · Weekly** and **Claude/GPT · 5-hour** — the third-party models group
 - each row: a meter for what is left, the percentage, and when the window refills
+- under each row, **how fast it is going and how long it lasts** — `1.6%/h · empty in 6h 12m`, or
+  `holding` when the last day was flat — beside a sparkline of the last two days
+- a line naming the last refill it saw, and whether that refill moved the weekly deadline (a new
+  week) or left it alone (a banked or holiday reset)
 - the whole thing turns urgent below 20% remaining, which is where banked resets unlock
 - a footer says when the reading was taken, so a stale number is never mistaken for a fresh one
 
@@ -41,8 +45,15 @@ section, but any section works — the widget sizes itself to its label.
 ## Use
 
 - **Left-click** the label for the card, **right-click** to read the quota again immediately.
-- **Refresh interval** is a widget setting (`refreshIntervalSec`, default 300 s, minimum 60). One
-  reading is a few seconds of `agy` start-up, so minutes rather than seconds is the sane range.
+- **Widget settings** (plugin settings in Omarchy, or inline in the bar entry in `shell.json`):
+  - `refreshIntervalSec` — how often to read, default 300 s, minimum 60. One reading is a few seconds
+    of `agy` start-up, so minutes rather than seconds is the sane range.
+  - `metric` — `Weekly` (default), `5-hour`, or `Lowest`. Which meter the bar label prints.
+  - `hideAbove` — a percentage, default 0. At or above it the label keeps only the glyph and drops
+    the number, so a healthy day stays quiet. 0 always shows the number.
+  - `refreshOnActivity` — default on. A `stat` of `agy`'s own history file every two minutes, and a
+    real read only when it changed: the meter is current right after a session without polling
+    `agy` any more often than your interval.
 - **The card's "Turn off" button**, or `bin/agy-quota-widget on|off|toggle|status`, collapses the
   meter to zero width and stops the timer — useful when you are not building. It remembers where the
   widget sat and puts it back there if it has since been taken off the bar. A keybinding is handy:
@@ -56,41 +67,34 @@ section, but any section works — the widget sizes itself to its label.
 - **On demand**, without the bar: `bin/agy-quota --text` prints the four windows, `--notify` sends
   them as a desktop notification, `--json` prints the record the widget reads.
 
-### Background watching (optional)
+#### Pace, and the refill history behind it
+
+Each successful reading appends one sample (at most one a minute, plus every time a meter moves up)
+to `${XDG_CACHE_HOME:-~/.cache}/agy-quota/history.json`, kept for eight days. From that series the
+reader fits a drain rate per bucket, restarts the fit at the current window's refill, and turns it
+into a runway. That answers the question `/usage` cannot: not "how much is left", but "will it last
+until the reset". Fewer than three samples over twenty minutes is not enough to say, so the line
+simply stays away until it knows.
+
+Because the samples include each window's reset time, a refill can be classified. Deadline moved: a
+new week started. Deadline unchanged: Google refilled the meter without restarting the clock — a
+banked or holiday reset, the kind that otherwise only shows up as a surprise.
+
+## Background watching (optional)
 
 `bin/agy-quota --watch` speaks only when something changed: a weekly meter refilled (a new week, a
 banked reset, a holiday reset), or a bucket fell under 20%. It keeps its own state, so it is silent
-otherwise. Run it from a systemd user timer every ten minutes:
-
-```ini
-# ~/.config/systemd/user/agy-quota-watch.service
-[Unit]
-Description=Watch Antigravity (agy) quota for refills and low limits
-
-[Service]
-Type=oneshot
-ExecStart=%h/.config/omarchy/plugins/lukexodus.agy-quota/bin/agy-quota --watch
-Nice=10
-```
-
-```ini
-# ~/.config/systemd/user/agy-quota-watch.timer
-[Unit]
-Description=Check Antigravity quota every ten minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=10min
-AccuracySec=30s
-
-[Install]
-WantedBy=timers.target
-```
+otherwise. Two unit files are in [`contrib/`](contrib/); copy them into `~/.config/systemd/user/`
+and enable the timer:
 
 ```bash
+cp contrib/agy-quota-watch.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now agy-quota-watch.timer
 ```
+
+The plugin stops at shipping the files: it never installs a unit or calls `systemctl` for you. If you
+put the plugin somewhere other than the standard plugin directory, point `ExecStart` at your copy.
 
 ## How it works
 
@@ -102,6 +106,8 @@ systemctl --user enable --now agy-quota-watch.timer
   `shape`) and carries a line that says what to do about it.
 - `bin/agy-quota-widget` flips a watched file, which is what makes the switch work in the tray just
   as well as on the bar, without restarting the shell.
+- `history.json` is the only thing that grows: one small sample per reading, capped at 3000 and
+  pruned to eight days. Deleting it costs you the pace line and the sparkline, nothing else.
 
 ### What keeps it honest
 
@@ -119,6 +125,18 @@ systemctl --user enable --now agy-quota-watch.timer
   behind your back. Readings and the watcher's state stay in
   `${XDG_CACHE_HOME:-~/.cache}/agy-quota/`.
 
+## Tests
+
+```bash
+python3 -m pytest tests -q
+```
+
+28 tests over the parsing, the failure classification, the freshness window and the lock, the sample
+history (throttling, jumps, pruning), the pace fit (drain, flat, restarted windows, too little data),
+refill classification, the watcher's transitions, and the widget's own contract: every string key it
+asks for exists, and the manifest's defaults match its schema. CI runs them on every push with
+`bash -n` and `py_compile` alongside.
+
 ## Remove
 
 ```bash
@@ -130,6 +148,15 @@ systemctl --user disable --now agy-quota-watch.timer 2>/dev/null  # if you added
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
+
+## Version history
+
+- **1.1.0** — drain rate and time to empty per meter, a two-day sparkline, refill provenance (new
+  window vs. the deadline unchanged), the `metric` and `hideAbove` settings, activity-driven refresh,
+  tests and CI, `contrib/` units.
+- **1.0.1** — one fetch at a time, a 45 s timeout and a 70 s watchdog, typed failures with a fix in
+  each hint, stale-but-real numbers dimmed rather than blanked, state moved to `~/.local/state`.
+- **1.0.0** — first release: the weekly and 5-hour meters, the card, the switch.
 
 Not affiliated with Google. `agy` and Antigravity are Google's; this is only a display for the numbers
 their CLI already fetches.

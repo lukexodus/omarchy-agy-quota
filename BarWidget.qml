@@ -33,6 +33,9 @@ BarWidget {
   property bool failed: false
   property string failure: ""
   property string hint: ""
+  // The last refill the reader watched happen, with whether it moved the
+  // window's deadline (a new week) or left it alone (a banked reset).
+  property var refill: null
   property bool refreshing: false
   // The last attempt was killed by the watchdog rather than answered.
   property bool stalled: false
@@ -48,6 +51,15 @@ BarWidget {
   // A reading is one status call, but the CLI still takes a few seconds to
   // start, so this stays minutes rather than seconds.
   readonly property int intervalSeconds: Math.max(60, Number(setting("refreshIntervalSec", 300)))
+  // Which meter the bar prints, and when the number may step aside.
+  readonly property string metric: {
+    var raw = String(setting("metric", "Weekly") || "Weekly").toLowerCase()
+    if (raw.indexOf("5") === 0 || raw.indexOf("five") === 0) return "fivehour"
+    if (raw.indexOf("low") === 0) return "lowest"
+    return "weekly"
+  }
+  readonly property int hideAbove: Math.max(0, Math.min(100, Number(setting("hideAbove", 0))))
+  readonly property bool activityRefresh: setting("refreshOnActivity", true) !== false
 
   // Every limit window in the record, flattened: the popup draws one line per
   // bucket, whatever group it belongs to, and the bar reads the lowest of them.
@@ -63,6 +75,8 @@ BarWidget {
           title: String(group.name || "") + (bucket.label ? " \u00b7 " + String(bucket.label) : ""),
           remaining: remaining,
           resetsAt: String(bucket.resetsAt || ""),
+          pace: bucket.pace || null,
+          series: Array.isArray(bucket.series) ? bucket.series : [],
           low: remaining >= 0 && remaining < 0.2
         })
       }
@@ -80,9 +94,26 @@ BarWidget {
     return null
   }
 
-  // The weekly Gemini meter is the one that runs out first and the one the
-  // 5-hour window refills under, so it is what the bar shows.
-  readonly property var headline: findBucket("gemini-weekly")
+  // Which meter the bar prints. Weekly is the default because it is the one
+  // that runs out first; `lowest` follows whichever is tightest right now.
+  readonly property var headline: {
+    if (metric === "lowest") return tightestBucket()
+    if (metric === "fivehour") return findBucket("gemini-5h") || findBucket("gemini-weekly")
+    return findBucket("gemini-weekly")
+  }
+
+  function tightestBucket() {
+    var best = null
+    for (var g = 0; g < groups.length; g++) {
+      var buckets = (groups[g] || {}).buckets || []
+      for (var b = 0; b < buckets.length; b++) {
+        var value = buckets[b].remaining
+        if (typeof value !== "number" || value < 0) continue
+        if (best === null || value < best.remaining) best = buckets[b]
+      }
+    }
+    return best
+  }
   readonly property real lowest: {
     var value = -1
     for (var i = 0; i < rows.length; i++) {
@@ -91,6 +122,49 @@ BarWidget {
     return value
   }
   readonly property bool low: lowest >= 0 && lowest < 0.2
+
+  // Drain rate and how long the meter lasts at it. Reading the raw number
+  // tells you where you are; the rate tells you whether you will make it.
+  function paceText(pace, remaining) {
+    if (!pace || typeof pace.perHour !== "number") return ""
+    if (remaining === 0) return strings.t("pace.emptyNow")
+    if (pace.perHour > -0.005) return strings.t("pace.holding")
+    var rate = Math.abs(pace.perHour) * 100
+    var text = strings.t("pace.rate").arg(rate < 10 ? rate.toFixed(1) : String(Math.round(rate)))
+    if (typeof pace.emptyInMs === "number" && pace.emptyInMs > 0) {
+      text += " \u00b7 " + strings.t("pace.empty").arg(spanText(pace.emptyInMs))
+    }
+    return text
+  }
+
+  function paceSuffix(pace, remaining) {
+    var note = paceText(pace, remaining)
+    return note ? " (" + note + ")" : ""
+  }
+
+  function spanText(ms) {
+    var minutes = Math.max(0, Math.round(ms / 60000))
+    var days = Math.floor(minutes / 1440)
+    var hours = Math.floor((minutes % 1440) / 60)
+    if (days > 0) return strings.t("reset.days").arg(days).arg(hours)
+    if (hours > 0) return strings.t("reset.hours").arg(hours).arg(minutes % 60)
+    return strings.t("reset.minutes").arg(minutes)
+  }
+
+  readonly property string refillNote: {
+    var info = root.refill
+    if (!info || !Array.isArray(info.buckets) || info.buckets.length === 0) return ""
+    if (root.nowMs - (Number(info.at) || 0) > 3 * 24 * 3600 * 1000) return ""
+    var parts = []
+    for (var i = 0; i < info.buckets.length; i++) {
+      var item = info.buckets[i] || {}
+      var name = String(item.label || item.id || "")
+      if (!name) continue
+      var key = item.movedDeadline ? "refill.new" : "refill.kept"
+      parts.push(strings.t(key).arg(name).arg(root.age(info.at, root.nowMs)))
+    }
+    return parts.join("; ")
+  }
 
   function percentOf(value) {
     if (typeof value !== "number" || value < 0) return strings.t("widget.unknown")
@@ -121,8 +195,14 @@ BarWidget {
     return strings.t("reset.minutes").arg(minutes)
   }
 
+  readonly property bool healthy: hideAbove > 0 && answered && headline !== null
+    && typeof headline.remaining === "number" && headline.remaining * 100 >= hideAbove
+
   readonly property string label: {
     if (!answered) return failed ? strings.t("widget.failedLabel") : strings.t("widget.loading")
+    // Above the threshold the number steps aside and only the glyph stays, so
+    // a healthy day is quiet but still clickable.
+    if (healthy) return "\u{f028a}"
     return "\u{f028a} " + percentOf(headline ? headline.remaining : -1)
   }
 
@@ -130,7 +210,7 @@ BarWidget {
     if (!answered) return failed ? (failure || strings.t("widget.failed")) : strings.t("widget.loading")
     var parts = []
     for (var i = 0; i < rows.length; i++) {
-      parts.push(rows[i].title + " " + percentOf(rows[i].remaining) + " " + strings.t("widget.left"))
+      parts.push(rows[i].title + " " + percentOf(rows[i].remaining) + " " + strings.t("widget.left") + paceSuffix(rows[i].pace, rows[i].remaining))
     }
     if (failed) parts.push(strings.t("widget.staleAge").arg(root.age(root.fetchedAtMs, Date.now())))
     if (failed && hint) parts.push(hint)
@@ -160,6 +240,7 @@ BarWidget {
     failure = String(parsed.error || "")
     hint = String(parsed.hint || "")
     fetchedAtMs = Number(parsed.fetchedAt) || 0
+    refill = parsed.refill || null
     answered = groups.length > 0
     refreshing = false
     stalled = false
@@ -267,6 +348,36 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
+  // Sessions land in agy's own history file. Its mtime is a cheap "work just
+  // happened" signal: one stat per couple of minutes, so the meter can answer
+  // right after a session ends without polling agy (seconds per call) oftener.
+  property double activitySeen: 0
+  readonly property string activityFile: (Quickshell.env("HOME") || "") + "/.gemini/antigravity-cli/history.jsonl"
+
+  Timer {
+    interval: 120000
+    repeat: true
+    running: root.bar !== null && !root.paused && root.activityRefresh
+    triggeredOnStart: true
+    onTriggered: if (!activityStat.running) activityStat.running = true
+  }
+
+  Process {
+    id: activityStat
+    command: ["stat", "-c", "%Y", root.activityFile]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var stamp = parseInt(String(text).trim(), 10) || 0
+        if (stamp <= root.activitySeen) return
+        root.activitySeen = stamp
+        // A reading taken moments ago already covers this session.
+        if (Date.now() - root.fetchedAtMs < 120000) return
+        root.refresh()
+      }
+    }
+  }
+
   // The countdowns only move while someone is looking at them.
   Timer {
     interval: 30000
@@ -298,6 +409,51 @@ BarWidget {
     }
   }
 
+  // A bucket's last two days as thin bars, so a drain that is about to fall
+  // off a cliff looks different from one that has been flat for a day.
+  component Sparkline: Item {
+    id: spark
+    property var points: []
+    property color tone: Commons.Color.accent
+    implicitHeight: Style.space(12)
+    readonly property real step: width / Math.max(1, points.length)
+    // Scaled to the series' own range rather than 0-100%: the meter above
+    // already says how much is left, so this only has to show the shape. The
+    // floor on the range keeps a flat day from looking like a cliff.
+    readonly property var window: {
+      var low = 1
+      var high = 0
+      for (var i = 0; i < points.length; i++) {
+        var value = Math.max(0, Math.min(1, Number(points[i][1]) || 0))
+        if (value < low) low = value
+        if (value > high) high = value
+      }
+      var half = Math.max((high - low) / 2, 0.03)
+      var middle = (high + low) / 2
+      var floor = Math.max(0, middle - half)
+      return { low: floor, high: Math.max(Math.min(1, middle + half), floor + 0.06) }
+    }
+    readonly property real span: window.high - window.low
+
+    Repeater {
+      model: spark.points
+
+      delegate: Rectangle {
+        required property var modelData
+        required property int index
+        readonly property real raw: Math.max(0, Math.min(1, Number(modelData[1]) || 0))
+        readonly property real value: Math.max(0, Math.min(1, (raw - spark.window.low) / spark.span))
+        x: Math.round(index * spark.step)
+        width: Math.max(1, Math.round(spark.step) - 1)
+        height: Math.max(1, Math.round(value * spark.height))
+        y: spark.height - height
+        radius: Math.min(width / 2, Style.space(1))
+        color: spark.tone
+        opacity: 0.7
+      }
+    }
+  }
+
   PopupCard {
     id: popup
     anchorItem: root
@@ -319,6 +475,19 @@ BarWidget {
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle
         font.bold: true
+      }
+
+      // When the last refill happened, and whether it moved the weekly clock:
+      // that difference is a new week versus a banked (or holiday) reset.
+      Text {
+        textFormat: Text.PlainText
+        visible: root.refillNote !== ""
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: root.refillNote
+        color: Commons.Color.accent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
       }
 
       Repeater {
@@ -377,6 +546,38 @@ BarWidget {
               height: parent.height
               radius: parent.radius
               color: row.modelData.low ? Commons.Color.urgent : Commons.Color.accent
+            }
+          }
+
+          // How fast it is going and how long it lasts: the number /usage
+          // makes you work out yourself, plus the shape of the last two days.
+          Item {
+            width: row.width
+            height: visible ? Math.max(paceLabel.implicitHeight, spark.implicitHeight) : 0
+            visible: paceLabel.text !== "" || spark.points.length > 1
+
+            Text {
+              id: paceLabel
+              textFormat: Text.PlainText
+              text: root.paceText(row.modelData.pace, row.modelData.remaining)
+              color: Commons.Color.popups.text
+              opacity: 0.55
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              anchors.left: parent.left
+              anchors.right: spark.left
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
+            }
+
+            Sparkline {
+              id: spark
+              points: row.modelData.series || []
+              tone: row.modelData.low ? Commons.Color.urgent : Commons.Color.accent
+              width: Style.space(72)
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
             }
           }
         }

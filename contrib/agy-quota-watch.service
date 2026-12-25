@@ -1,0 +1,13 @@
+# Copy this file and agy-quota-watch.timer into ~/.config/systemd/user/,
+# then: systemctl --user daemon-reload && systemctl --user enable --now agy-quota-watch.timer
+#
+# The path below is where Omarchy installs the plugin. If you cloned it
+# somewhere else, point ExecStart at that copy's bin/agy-quota.
+[Unit]
+Description=Watch Antigravity (agy) quota for refills and low limits
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/omarchy/plugins/lukexodus.agy-quota/bin/agy-quota --watch
+# A reading is a status call plus a short CLI start: no model turn, no quota.
+Nice=10
