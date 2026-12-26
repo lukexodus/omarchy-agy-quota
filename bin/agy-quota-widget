@@ -21,6 +21,9 @@ PROVIDER="$STATE/provider.json"
 RESET="$STATE/reset.json"
 LABEL="$STATE/label.json"
 mkdir -p "$STATE"
+# The state files have names anyone could guess; the directory is what keeps
+# another account from planting one. Ours alone, and only ours to read.
+chmod 700 "$STATE" "$CACHE" 2>/dev/null || true
 
 # Older builds kept both in the cache directory; carry them over once.
 for old in paused placement.json; do
@@ -35,6 +38,23 @@ usage() {
   echo "       agy-quota-widget provider [gemini|claude|toggle] [seed]"
   echo "       agy-quota-widget reset [relative|clock|toggle] [seed]"
   echo "       agy-quota-widget label [percent|empty|reset|toggle] [seed]"
+}
+
+# Replace a small state file in one step. mktemp creates the temporary with
+# O_EXCL and 0600, so a file or symlink planted at a guessable name cannot
+# redirect the write, and the rename replaces the destination instead of
+# following a symlink that sits there. The widget watches these paths, and a
+# rename is the signal it already relies on.
+save_state() {
+  local dest="$1" tmp status
+  tmp=$(mktemp "$STATE/.state.XXXXXX") || return 1
+  if cat >"$tmp"; then
+    mv -f "$tmp" "$dest"
+  else
+    status=$?
+    rm -f "$tmp"
+    return "$status"
+  fi
 }
 
 # The section the widget sits in and the id it comes after, as JSON, or
@@ -55,7 +75,7 @@ placement() {
 remember() {
   local where
   where=$(placement)
-  [[ -n $where ]] && printf '%s\n' "$where" >"$PLACEMENT"
+  [[ -n $where ]] && printf '%s\n' "$where" | save_state "$PLACEMENT"
   return 0
 }
 
@@ -98,8 +118,8 @@ window_command() {
       exit 2
       ;;
   esac
-  jq -cn --arg metric "$target" --arg seed "$seed" '{metric: $metric, seed: $seed}' >"$WINDOW.tmp" &&
-    mv "$WINDOW.tmp" "$WINDOW" || exit 1
+  jq -cn --arg metric "$target" --arg seed "$seed" '{metric: $metric, seed: $seed}' |
+    save_state "$WINDOW" || exit 1
   echo "$target"
 }
 
@@ -119,8 +139,8 @@ provider_command() {
       exit 2
       ;;
   esac
-  jq -cn --arg provider "$target" --arg seed "$seed" '{provider: $provider, seed: $seed}' >"$PROVIDER.tmp" &&
-    mv "$PROVIDER.tmp" "$PROVIDER" || exit 1
+  jq -cn --arg provider "$target" --arg seed "$seed" '{provider: $provider, seed: $seed}' |
+    save_state "$PROVIDER" || exit 1
   echo "$target"
 }
 
@@ -139,8 +159,8 @@ reset_command() {
       exit 2
       ;;
   esac
-  jq -cn --arg style "$target" --arg seed "$seed" '{style: $style, seed: $seed}' >"$RESET.tmp" &&
-    mv "$RESET.tmp" "$RESET" || exit 1
+  jq -cn --arg style "$target" --arg seed "$seed" '{style: $style, seed: $seed}' |
+    save_state "$RESET" || exit 1
   echo "$target"
 }
 
@@ -164,15 +184,18 @@ label_command() {
       exit 2
       ;;
   esac
-  jq -cn --arg style "$target" --arg seed "$seed" '{style: $style, seed: $seed}' >"$LABEL.tmp" &&
-    mv "$LABEL.tmp" "$LABEL" || exit 1
+  jq -cn --arg style "$target" --arg seed "$seed" '{style: $style, seed: $seed}' |
+    save_state "$LABEL" || exit 1
   echo "$target"
 }
 
 case "${1:-toggle}" in
   off | pause)
     remember
-    printf '1\n' >"$FILE"
+    # Written in place, not replaced: the widget's watch is on this path and a
+    # rename moves the inode out from under it. The directory is 0700, so the
+    # name is only guessable by the account that owns it anyway.
+    printf '1\n' >"$FILE" || exit 1
     state="off"
     ;;
   on | resume)
@@ -187,7 +210,7 @@ case "${1:-toggle}" in
       state="on"
     else
       remember
-      printf '1\n' >"$FILE"
+      printf '1\n' >"$FILE" || exit 1
       state="off"
     fi
     ;;

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "lukexodus.agy-quota",
   "name": "Antigravity quota",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "author": "lukexodus",
   "description": "Live Antigravity (agy) quota in the bar: Gemini or Claude/GPT meters read from `agy usage`, with drain rate, time to empty, whether it lasts until the reset, its own provider/window/reset/label controls in the card, and no agent turn off the quota",
   "kinds": [

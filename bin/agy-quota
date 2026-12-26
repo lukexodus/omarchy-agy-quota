@@ -23,8 +23,10 @@ import contextlib
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +60,15 @@ HISTORY_KEEP_MS = 8 * 24 * 3600 * 1000
 HISTORY_MAX = 3000
 SAMPLE_MIN_GAP_MS = 60_000
 PACE_WINDOW_MS = 24 * 3600 * 1000
+# A quota summary is a few kilobytes, and the state files we keep are smaller
+# still. These are not tuning knobs: an answer or a file past them is not what
+# this reads, so the read stops instead of growing memory to fit it.
+MAX_STDOUT = 8 * 1024 * 1024
+MAX_STDERR_TAIL = 4 * 1024
+MAX_STATE_BYTES = 4 * 1024 * 1024
+MAX_GROUPS = 8
+MAX_BUCKETS = 16
+MAX_FIELD = 200
 PACE_MIN_SAMPLES = 3
 PACE_MIN_SPAN_MS = 20 * 60 * 1000
 SERIES_WINDOW_MS = 48 * 3600 * 1000
@@ -91,6 +102,10 @@ def cache_dir() -> Path:
   base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
   path = Path(base) / "agy-quota"
   path.mkdir(parents=True, exist_ok=True)
+  # Ours alone: the files here have names anyone could guess, so the directory
+  # is what keeps another account from planting something in it.
+  with contextlib.suppress(OSError):
+    os.chmod(path, 0o700)
   return path
 
 
@@ -125,38 +140,124 @@ def classify(exc: BaseException) -> tuple[str, str]:
   return "other", ""
 
 
+class Answer:
+  """What `reason_text` needs from a finished process: its code and the tail of
+  its stderr, without either stream having been held in memory whole."""
+
+  def __init__(self, returncode: int, stderr: str):
+    self.returncode = returncode
+    self.stderr = stderr
+
+
+def read_capped(stream, limit: int) -> bytes:
+  """Read to EOF, refusing to hold more than `limit` bytes.
+
+  A child that prints without end is broken, not informative. Stopping at the
+  limit keeps a bad answer from becoming a memory problem, which the wrapper's
+  timeout alone cannot do: it fires after the bytes have already arrived."""
+  kept = bytearray()
+  while True:
+    chunk = stream.read(65536)
+    if not chunk:
+      return bytes(kept)
+    kept.extend(chunk)
+    if len(kept) > limit:
+      raise RuntimeError("agy printed far more than a quota summary; the reading was dropped.")
+
+
 def fetch():
   # `--log-file` is a top-level flag, so it goes before the subcommand; the
   # usage subcommand would reject it.
   command = ["timeout", str(WALL_TIMEOUT), AGY, "--log-file", LOG_TARGET, "usage", "--json"]
-  result = subprocess.run(command, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
-  if result.returncode == 124:
+  with tempfile.TemporaryFile() as errors:
+    process = subprocess.Popen(
+      command,
+      stdout=subprocess.PIPE,
+      stderr=errors,
+      # Its own session, so a capped read can take the wrapper and the CLI
+      # behind it down together instead of leaving a token refresh running.
+      start_new_session=True,
+    )
+    try:
+      stdout = read_capped(process.stdout, MAX_STDOUT)
+      returncode = process.wait(timeout=FETCH_TIMEOUT)
+    except BaseException:
+      with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+      process.wait()
+      raise
+    finally:
+      if process.stdout:
+        process.stdout.close()
+    errors.seek(0, os.SEEK_END)
+    size = errors.tell()
+    errors.seek(max(0, size - MAX_STDERR_TAIL))
+    stderr = errors.read().decode("utf-8", "replace")
+  if returncode == 124:
     raise subprocess.TimeoutExpired(command, WALL_TIMEOUT)
-  if result.returncode != 0:
-    raise RuntimeError(reason_text(result))
-  return json.loads(result.stdout)
+  if returncode != 0:
+    raise RuntimeError(reason_text(Answer(returncode, stderr)))
+  return json.loads(stdout)
+
+
+def clip(value, limit: int = MAX_FIELD) -> str:
+  return str(value or "")[:limit]
 
 
 def normalize(payload) -> list:
+  """The four meters, and nothing else the answer may have carried.
+
+  Every string is clipped and both counts are bounded, because this record is
+  kept on disk and handed to the widget: a CLI that started printing more than
+  a quota summary must not grow the file it is saved in."""
   data = ((payload or {}).get("command") or {}).get("data") or {}
   groups = []
-  for group in data.get("groups") or []:
+  for group in (data.get("groups") or [])[:MAX_GROUPS]:
     if not isinstance(group, dict):
       continue
     buckets = []
-    for bucket in group.get("buckets") or []:
+    for bucket in (group.get("buckets") or [])[:MAX_BUCKETS]:
       if not isinstance(bucket, dict):
         continue
-      name = str(bucket.get("name") or "")
+      name = clip(bucket.get("name"), 64)
       buckets.append({
-        "id": str(bucket.get("id") or ""),
+        "id": clip(bucket.get("id"), 64),
         "label": SHORT_NAMES.get(name, name),
         "remaining": fraction(bucket.get("remaining_fraction")),
-        "resetsAt": str(bucket.get("reset_time") or ""),
-        "detail": str(bucket.get("description") or ""),
+        "resetsAt": clip(bucket.get("reset_time"), 64),
+        "detail": clip(bucket.get("description")),
       })
-    groups.append({"name": SHORT_GROUPS.get(str(group.get("name") or ""), str(group.get("name") or "")), "buckets": buckets})
+    name = clip(group.get("name"), 64)
+    groups.append({"name": SHORT_GROUPS.get(name, name), "buckets": buckets})
   return groups
+
+
+def write_json_atomic(path: Path, payload) -> None:
+  """One small JSON file, replaced in a single step.
+
+  The temporary is created exclusively by mkstemp, so a file or a symlink
+  planted at a guessable name cannot redirect the write, and the rename
+  replaces the destination instead of following a symlink that sits there."""
+  path.parent.mkdir(parents=True, exist_ok=True)
+  handle, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+  try:
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+      json.dump(payload, stream)
+    os.replace(tmp_name, path)
+  except BaseException:
+    with contextlib.suppress(OSError):
+      os.unlink(tmp_name)
+    raise
+
+
+def read_json(path: Path, fallback):
+  """JSON we wrote earlier, read with a ceiling: a state file that grew past a
+  sane size is treated as absent rather than loaded whole."""
+  try:
+    with open(path, encoding="utf-8") as handle:
+      return json.loads(handle.read(MAX_STATE_BYTES))
+  except Exception:
+    return fallback
 
 
 def history_path() -> Path:
@@ -164,11 +265,7 @@ def history_path() -> Path:
 
 
 def read_history() -> dict:
-  try:
-    with open(history_path(), encoding="utf-8") as handle:
-      history = json.load(handle)
-  except Exception:
-    return {"samples": [], "refill": None}
+  history = read_json(history_path(), None)
   if not isinstance(history, dict):
     return {"samples": [], "refill": None}
   if not isinstance(history.get("samples"), list):
@@ -177,11 +274,7 @@ def read_history() -> dict:
 
 
 def write_history(history: dict) -> None:
-  path = history_path()
-  tmp = path.with_suffix(".tmp")
-  with open(tmp, "w", encoding="utf-8") as handle:
-    json.dump(history, handle)
-  os.replace(tmp, path)
+  write_json_atomic(history_path(), history)
 
 
 def sample_of(rec: dict) -> dict:
@@ -333,19 +426,11 @@ def record(ok: bool, groups: list, fetched_at: int, error: str = "", reason: str
 
 
 def read_last():
-  try:
-    with open(cache_dir() / "last.json", encoding="utf-8") as handle:
-      return json.load(handle)
-  except Exception:
-    return None
+  return read_json(cache_dir() / "last.json", None)
 
 
 def write_last(rec: dict) -> None:
-  path = cache_dir() / "last.json"
-  tmp = path.with_suffix(".tmp")
-  with open(tmp, "w", encoding="utf-8") as handle:
-    json.dump(rec, handle)
-  os.replace(tmp, path)
+  write_json_atomic(cache_dir() / "last.json", rec)
 
 
 @contextlib.contextmanager
@@ -354,7 +439,12 @@ def fetch_lock(wait_seconds: int = 20):
 
   The wait stays well inside the widget's 70s watchdog, so a caller that has to
   queue behind another fetch still answers before the widget gives up on it."""
-  handle = open(cache_dir() / "fetch.lock", "w")
+  # O_NOFOLLOW: a symlink where the lock belongs fails the read rather than
+  # pointing the lock at a file somewhere else.
+  handle = os.fdopen(
+    os.open(cache_dir() / "fetch.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600),
+    "r+",
+  )
   deadline = time.monotonic() + wait_seconds
   locked = False
   try:
@@ -651,20 +741,12 @@ def watch_state_path() -> Path:
 
 
 def read_watch() -> dict:
-  try:
-    with open(watch_state_path(), encoding="utf-8") as handle:
-      state = json.load(handle)
-  except Exception:
-    return {}
+  state = read_json(watch_state_path(), {})
   return state if isinstance(state, dict) else {}
 
 
 def write_watch(state: dict) -> None:
-  path = watch_state_path()
-  tmp = path.with_suffix(".tmp")
-  with open(tmp, "w", encoding="utf-8") as handle:
-    json.dump(state, handle)
-  os.replace(tmp, path)
+  write_json_atomic(watch_state_path(), state)
 
 
 def watch() -> int:

@@ -5,6 +5,7 @@ Run with: python3 -m pytest tests
 
 import contextlib
 import datetime
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -493,3 +495,72 @@ def test_manifest_agrees_with_the_files_beside_it():
   for item in schema:
     if item["type"] == "enum":
       assert item["defaultValue"] in item["options"], item["key"]
+
+
+def test_read_capped_stops_at_the_ceiling(quota):
+  assert quota.read_capped(io.BytesIO(b"small"), 10) == b"small"
+  with pytest.raises(RuntimeError):
+    quota.read_capped(io.BytesIO(b"x" * 11), 10)
+
+
+def test_a_flooding_cli_is_cut_off_instead_of_buffered(quota, monkeypatch, tmp_path):
+  script = tmp_path / "flood"
+  script.write_text("#!/usr/bin/env bash\nhead -c 20000000 /dev/zero | tr '\\0' 'x'\n")
+  script.chmod(0o755)
+  monkeypatch.setattr(quota, "AGY", str(script))
+  with pytest.raises(RuntimeError, match="far more than a quota summary"):
+    quota.fetch()
+
+
+def test_state_files_are_replaced_not_followed(quota, tmp_path):
+  """A symlink planted at a state path is replaced, not written through: the
+  temporary is exclusive and the rename does not follow the link."""
+  cache = tmp_path / "cache" / "agy-quota"
+  cache.mkdir(parents=True)
+  outside = tmp_path / "outside.txt"
+  outside.write_text("keep")
+  os.symlink(outside, cache / "last.json")
+  quota.write_last({"ok": True, "groups": []})
+  assert outside.read_text() == "keep"
+  assert not (cache / "last.json").is_symlink()
+  assert json.loads((cache / "last.json").read_text())["ok"] is True
+
+
+def test_a_state_file_past_the_ceiling_reads_as_absent(quota, tmp_path):
+  small = tmp_path / "small.json"
+  small.write_text('{"ok": 1}')
+  assert quota.read_json(small, None) == {"ok": 1}
+  huge = tmp_path / "huge.json"
+  huge.write_text('{"pad": "' + "x" * quota.MAX_STATE_BYTES + '"}')
+  assert quota.read_json(huge, "fallback") == "fallback"
+
+
+def test_normalize_keeps_four_meters_and_clips_them(quota):
+  groups = [{"name": "g" * 500, "buckets": [
+      {"id": "i" * 500, "name": "n" * 500, "remaining_fraction": 0.5,
+       "reset_time": "r" * 500, "description": "d" * 5000} for _ in range(40)]}
+    for _ in range(20)]
+  kept = quota.normalize({"command": {"data": {"groups": groups}}})
+  assert len(kept) == quota.MAX_GROUPS
+  assert all(len(group["buckets"]) <= quota.MAX_BUCKETS for group in kept)
+  bucket = kept[0]["buckets"][0]
+  assert len(kept[0]["name"]) == 64
+  assert len(bucket["id"]) == 64 and len(bucket["resetsAt"]) == 64
+  assert len(bucket["detail"]) == quota.MAX_FIELD
+
+
+def test_the_widget_helper_replaces_its_state_file(tmp_path):
+  """Same guarantee in bash: the helper's mktemp temporary is exclusive, so a
+  symlink at window.json is replaced rather than written through."""
+  state = tmp_path / "state" / "agy-quota"
+  state.mkdir(parents=True)
+  outside = tmp_path / "outside.txt"
+  outside.write_text("keep")
+  os.symlink(outside, state / "window.json")
+  env = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")}
+  done = subprocess.run([str(ROOT / "bin" / "agy-quota-widget"), "window", "weekly"],
+                        capture_output=True, text=True, env=env, timeout=60)
+  assert done.returncode == 0, done.stderr
+  assert outside.read_text() == "keep"
+  assert not (state / "window.json").is_symlink()
+  assert json.loads((state / "window.json").read_text())["metric"] == "weekly"

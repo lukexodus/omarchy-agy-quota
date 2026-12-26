@@ -169,6 +169,14 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
   number but dims the label and names its age in the tooltip, instead of freezing silently.
 - **No log growth.** The CLI writes to `/dev/null`; set `AGY_QUOTA_LOG` to a path to keep one while
   debugging.
+- **A bounded read.** The CLI's answer is read to a hard ceiling (8 MiB of stdout, the last 4 KiB of
+  stderr, eight meters at most, every field clipped). Past that the reading is dropped rather than
+  buffered, and the child's whole session is killed instead of left to finish a token refresh. State
+  files are read with the same kind of ceiling, so a file that grew is treated as absent.
+- **State written exclusively.** Each state file is written to an `mkstemp` temporary — created
+  exclusively, mode 0600 — and renamed into place, so a file or symlink planted at a guessable name
+  cannot redirect the write. Both state directories are `0700` and the code that opens a path for
+  writing does not follow a symlink there.
 - **State where it belongs.** The switch and the remembered position live in
   `${XDG_STATE_HOME:-~/.local/state}/agy-quota/`, so a cache cleaner cannot switch the meter back on
   behind your back. Readings and the watcher's state stay in
@@ -180,13 +188,15 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
 python3 -m pytest tests -q
 ```
 
-41 tests over the parsing, the failure classification, the freshness window and the lock, the sample
+47 tests over the parsing, the failure classification, the freshness window and the lock, the sample
 history (throttling, jumps, pruning), the pace fit (drain, flat, restarted windows, too little data),
 refill classification, the verdict's two directions, the watcher's transitions and its watermark, the
 card's helpers' toggle-and-seed, `--compact`, the doctor's output, `--version`, and the widget's own
 contract: the bucket ids it builds are the ids `agy` sends, every string key it asks for exists, and
 the manifest's defaults match its schema. CI runs them on every push with `bash -n` and `py_compile`
-alongside.
+alongside. The hardening tests are ordinary ones: a flooding CLI is cut off, a symlink at a state
+path is replaced rather than written through, a state file past the ceiling reads as absent, and the
+record keeps four meters with every field clipped.
 
 ## Remove
 
@@ -214,6 +224,11 @@ No credentials are read, stored, or sent anywhere; `agy` does its own auth and t
 
 ## Version history
 
+- **1.4.1** — harden the read and the state files: the CLI's answer is read to a hard ceiling with its
+  session killed past it, meters and fields are bounded before the record is kept, state files are
+  written to an exclusive `mkstemp` temporary and renamed into place, and both state directories are
+  `0700`. The switch's own flag stays a plain in-place write, because the widget's watch is on that
+  path. Six tests cover the new guarantees.
 - **1.4.0** — the card holds the controls: provider, window, reset time and label as buttons, written
   as seeded overrides in `~/.local/state/agy-quota` so a click never outranks the setting; a
   `lowWatermark` the bar's urgency and the watcher both follow; `Clock time` resets; `--compact` and
