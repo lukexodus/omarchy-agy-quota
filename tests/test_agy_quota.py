@@ -228,6 +228,51 @@ def bucket(remaining=0.5, reset_in_hours=3.0):
   return {"id": "gemini-weekly", "remaining": remaining, "resetsAt": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def test_low_watermark_comes_from_the_setting_then_the_environment(quota, monkeypatch):
+  monkeypatch.delenv("AGY_QUOTA_LOW", raising=False)
+  monkeypatch.setattr(quota, "bar_setting", lambda name, fallback=None: 35 if name == "lowWatermark" else fallback)
+  assert quota.low_watermark() == pytest.approx(0.35)
+  # The environment wins, for a one-off run.
+  monkeypatch.setenv("AGY_QUOTA_LOW", "50")
+  assert quota.low_watermark() == pytest.approx(0.50)
+  # A fraction is accepted as well as a percent.
+  monkeypatch.setenv("AGY_QUOTA_LOW", "0.4")
+  assert quota.low_watermark() == pytest.approx(0.40)
+  # Junk falls back to the stock 20%, and the ends stay sane.
+  monkeypatch.setenv("AGY_QUOTA_LOW", "nonsense")
+  assert quota.low_watermark() == pytest.approx(quota.LOW_WATERMARK)
+  monkeypatch.setenv("AGY_QUOTA_LOW", "150")
+  assert quota.low_watermark() == pytest.approx(0.99)
+
+
+def test_watch_pings_at_the_configured_watermark(quota, monkeypatch):
+  spoken = []
+  monkeypatch.setattr(quota, "send", lambda head, body, urgency="normal": spoken.append(head))
+  monkeypatch.setattr(quota, "low_watermark", lambda: 0.5)
+  readings = [rec_at(quota, 1, weekly=0.6), rec_at(quota, 2, weekly=0.4)]
+  monkeypatch.setattr(quota, "current", lambda force=False: readings.pop(0))
+  assert quota.watch() == 0 and spoken == []
+  assert quota.watch() == 0 and len(spoken) == 1
+  assert "under 50%" in spoken[0], "the ping names the configured line"
+
+
+def test_compact_is_one_short_line(quota, monkeypatch):
+  monkeypatch.setattr(quota, "bar_setting", lambda name, fallback=None: "Gemini" if name == "provider" else fallback)
+  rec = rec_at(quota, 1, weekly=0.57, five=0.34)
+  rec["groups"][0]["buckets"][0]["verdict"] = {"kind": "short", "marginMs": HOUR}
+  assert quota.compact(rec) == "57%w 34%5h!"
+  rec["groups"][0]["buckets"][0]["verdict"] = {"kind": "lasts", "marginMs": HOUR}
+  assert quota.compact(rec) == "57%w 34%5h"
+  assert quota.compact({"groups": []}) == "no quota"
+
+
+def test_provider_prefix_follows_the_setting(quota, monkeypatch):
+  monkeypatch.setattr(quota, "bar_setting", lambda name, fallback=None: "Claude/GPT" if name == "provider" else fallback)
+  assert quota.provider_prefix() == "3p-"
+  monkeypatch.setattr(quota, "bar_setting", lambda name, fallback=None: fallback)
+  assert quota.provider_prefix() == "gemini-"
+
+
 def test_verdict_says_whether_it_lasts_until_the_reset(quota):
   # Three hours of window, five hours of quota: it lasts, with time spare.
   safe = quota.verdict_for(bucket(0.5, 3), {"perHour": -0.1, "emptyInMs": 5 * HOUR})

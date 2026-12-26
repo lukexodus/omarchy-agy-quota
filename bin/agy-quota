@@ -561,6 +561,42 @@ def countdown(iso: str) -> str:
   return f"{mins}m"
 
 
+def find_bucket(rec: dict, bucket_id: str):
+  for group in rec.get("groups") or []:
+    for bucket in group.get("buckets") or []:
+      if bucket.get("id") == bucket_id:
+        return bucket
+  return None
+
+
+def provider_prefix() -> str:
+  raw = str(bar_setting("provider", "Gemini") or "Gemini").strip().lower()
+  if raw.startswith("cl") or raw.startswith("3p") or raw.startswith("third"):
+    return "3p-"
+  return "gemini-"
+
+
+def compact(rec: dict) -> str:
+  """One short line for a prompt or a status bar: the provider's two windows,
+  and a bang when the pace says one will not reach its reset."""
+  if not rec.get("groups"):
+    return "no quota"
+  prefix = provider_prefix()
+  parts, short = [], False
+  for suffix, name in (("weekly", "w"), ("5h", "5h")):
+    bucket = find_bucket(rec, prefix + suffix)
+    if not bucket:
+      continue
+    remaining = bucket.get("remaining")
+    if isinstance(remaining, (int, float)) and remaining >= 0:
+      parts.append(f"{round(remaining * 100)}%{name}")
+    verdict = bucket.get("verdict")
+    if isinstance(verdict, dict) and verdict.get("kind") == "short":
+      short = True
+  line = " ".join(parts) if parts else "no quota"
+  return line + ("!" if short else "")
+
+
 def text(rec: dict) -> str:
   lines = []
   for group in rec.get("groups") or []:
@@ -646,6 +682,7 @@ def watch() -> int:
   seen = state.get("buckets") if isinstance(state.get("buckets"), dict) else {}
   flagged = state.get("low") if isinstance(state.get("low"), dict) else {}
   warned = state.get("forecast") if isinstance(state.get("forecast"), dict) else {}
+  low = low_watermark()
   refilled, drained, doomed = [], [], []
   for group in rec["groups"]:
     for bucket in group["buckets"]:
@@ -670,8 +707,8 @@ def watch() -> int:
       if key.endswith("-weekly") and short and now > 0 and was is not None and not warned.get(key):
         doomed.append(f"{name} will run out {span(verdict['marginMs'])} before it resets, at this week's pace")
         warned[key] = True
-      if now < LOW_WATERMARK:
-        if was is not None and was >= LOW_WATERMARK and not flagged.get(key):
+      if now < low:
+        if was is not None and was >= low and not flagged.get(key):
           drained.append(f"{name} is down to {percent(now)}")
           flagged[key] = True
       else:
@@ -686,8 +723,8 @@ def watch() -> int:
     send("Antigravity quota: it will not last", "\n".join(doomed), "low")
   if drained:
     send(
-      "Antigravity quota under 20%",
-      "\n".join(drained) + "\nBanked resets unlock below 20%; claim one from /usage.",
+      f"Antigravity quota under {percent(low)}",
+      "\n".join(drained) + f"\nBanked resets unlock below {percent(low)}; claim one from /usage.",
       "low",
     )
   return 0
@@ -701,12 +738,13 @@ def plugin_version() -> str:
     return "unknown"
 
 
-def bar_placement() -> str:
+def bar_slot():
+  """Where the widget sits and what it was told: (section, previous id, entry)."""
   try:
     with open(Path.home() / ".config" / "omarchy" / "shell.json", encoding="utf-8") as handle:
       layout = ((json.load(handle) or {}).get("bar") or {}).get("layout") or {}
   except Exception:
-    return "shell.json unreadable"
+    return None
   for section, items in layout.items():
     if not isinstance(items, list):
       continue
@@ -715,9 +753,55 @@ def bar_placement() -> str:
       continue
     at = ids.index("lukexodus.agy-quota")
     entry = items[at] if isinstance(items[at], dict) else {}
-    chosen = ", ".join(f"{key}={value}" for key, value in entry.items() if key != "id") or "defaults"
-    return f"{section}, after {ids[at - 1] if at else 'nothing'}; {chosen}"
-  return "not on the bar"
+    return section, (ids[at - 1] if at else ""), entry
+  return None
+
+
+def bar_setting(name: str, fallback=None):
+  slot = bar_slot()
+  if not slot:
+    return fallback
+  value = (slot[2] or {}).get(name)
+  return fallback if value is None else value
+
+
+def bar_placement() -> str:
+  slot = bar_slot()
+  if slot is None:
+    return "not on the bar" if _shell_json_exists() else "shell.json unreadable"
+  section, after, entry = slot
+  chosen = ", ".join(f"{key}={value}" for key, value in entry.items() if key != "id") or "defaults"
+  return f"{section}, after {after or 'nothing'}; {chosen}"
+
+
+def _shell_json_exists() -> bool:
+  return (Path.home() / ".config" / "omarchy" / "shell.json").exists()
+
+
+def low_watermark() -> float:
+  """Where "running low" starts.
+
+  The widget's own setting decides, so the bar and the watcher cannot disagree;
+  AGY_QUOTA_LOW overrides it for a one-off run. Percent, or a fraction if the
+  number is 1 or less."""
+  raw = os.environ.get("AGY_QUOTA_LOW")
+  value = None
+  if raw is not None:
+    try:
+      value = float(str(raw).strip())
+    except Exception:
+      value = None
+  else:
+    candidate = bar_setting("lowWatermark")
+    if candidate is not None:
+      try:
+        value = float(candidate)
+      except Exception:
+        value = None
+  if value is None:
+    return LOW_WATERMARK
+  fraction = value if value <= 1 else value / 100.0
+  return max(0.01, min(0.99, fraction))
 
 
 def state_note(name: str) -> str:
@@ -766,6 +850,7 @@ def doctor() -> int:
   print(f"history        {len(samples)} samples{age}  ({history_path()})")
 
   paused = state_note("paused")
+  print(f"low watermark  {percent(low_watermark())} remaining")
   print(f"meter switch   {'off' if paused else 'on'}")
   window = state_note("window.json")
   provider = state_note("provider.json")
@@ -790,7 +875,9 @@ def main() -> int:
   if "--watch" in args:
     return watch()
   rec = current(force="--force" in args)
-  if "--text" in args:
+  if "--compact" in args:
+    print(compact(rec))
+  elif "--text" in args:
     print(text(rec))
   elif "--notify" in args:
     notify(rec)

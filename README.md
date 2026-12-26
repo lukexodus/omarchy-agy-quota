@@ -5,9 +5,13 @@ Live [Antigravity](https://antigravity.google/) (`agy`) quota in the Omarchy bar
 
 ![The quota card, showing weekly and 5-hour meters for the Gemini and Claude/GPT model groups](preview.png)
 
+The card is also where you change things: which provider the bar reflects, which window it reads,
+how a reset is written, and what the label counts — four buttons in the card, no settings dialog in
+between.
+
 In the bar it is one glyph and one number — percent, time to empty, or the countdown to the reset:
 
-<p align="center"><img src="docs/bar.png" alt="The meter in the Omarchy bar: a quota glyph and 41%" width="114"></p>
+<p align="center"><img src="docs/bar.png" alt="The meter in the Omarchy bar: a quota glyph and the percentage left" width="84"></p>
 
 ## What it shows
 
@@ -26,6 +30,10 @@ and a card with every limit window in the account:
   "when it refills" as two facts and leaves the subtraction to you; that subtraction is the point
 - the whole thing turns urgent below 20% remaining, which is where banked resets unlock
 - a footer says when the reading was taken, so a stale number is never mistaken for a fresh one
+- a **Settings** page in the card itself, where the four choices you actually change land as buttons:
+  which provider the bar reflects, which window, how a reset reads, and what the label counts
+
+![The card's settings page](docs/settings.png)
 
 `agy usage` asks Google's quota endpoint directly. It is a status call, not a model call: the answer
 comes back with `num_turns: 0`, no tokens, and no conversation, so reading the meter never costs
@@ -68,9 +76,20 @@ section, but any section works — the widget sizes itself to its label.
     the number, so a healthy day stays quiet. 0 always shows the number.
   - `label` — `Percent` (default), `Time to empty`, or `Reset countdown`: what the bar's single
     number means.
+  - `lowWatermark` — a percentage, default 20. At or below it the bar reads as urgent and the watcher
+    speaks up. 20 is where Google's banked resets unlock, which is why it is the default.
+  - `resetStyle` — `Relative` (default) reads a refill as `13h 36m`, `Clock time` as `Sun 08:34`.
   - `refreshOnActivity` — default on. A `stat` of `agy`'s own history file every two minutes, and a
     real read only when it changed: the meter is current right after a session without polling
     `agy` any more often than your interval.
+- **Settings in the card** — the footer's button opens the same four choices as buttons: provider,
+  window, reset time, bar label. Each pick applies at once and survives a restart, because it is
+  written to `~/.local/state/agy-quota/`; changing the matching setting in `shell.json` takes over
+  again, so a click can never quietly outrank the setting. `omarchy-shell lukexodus.agy-quota settings`
+  opens the card on that page from a keybinding.
+- **When something breaks**, the card grows the one button that helps: `Log in` when the reading says
+  you are signed out, `Copy diagnostics` when a read failed — `--doctor` on your clipboard, ready to
+  paste into an issue.
 - **The card's "Turn off" button**, or `bin/agy-quota-widget on|off|toggle|status`, collapses the
   meter to zero width and stops the timer — useful when you are not building. It remembers where the
   widget sat and puts it back there if it has since been taken off the bar. A keybinding is handy:
@@ -81,10 +100,11 @@ section, but any section works — the widget sizes itself to its label.
   o.bind("SUPER + ALT + U", "Antigravity meter on/off", "~/.config/omarchy/plugins/lukexodus.agy-quota/bin/agy-quota-widget toggle")
   ```
 
-- **On demand**, without the bar: `bin/agy-quota --text` prints the four windows, `--notify` sends
-  them as a desktop notification, `--json` prints the record the widget reads, `--doctor` checks
-  everything the meter needs (agy, sign-in, a live read, the history, the switch, the units, where it
-  sits on the bar), `--version` prints what you are running.
+- **On demand**, without the bar: `bin/agy-quota --text` prints the four windows, `--compact` prints
+  one line for a status bar — `11%w 67%5h!` (a `!` marks a window that will not reach its reset) —
+  `--notify` sends the windows as a desktop notification, `--json` prints the record the widget
+  reads, `--doctor` checks everything the meter needs (agy, sign-in, a live read, the history, the
+  switch, the units, where it sits on the bar), `--version` prints what you are running.
 - **Keybindings** for the same things the mouse does:
 
   ```lua
@@ -160,13 +180,13 @@ put the plugin somewhere other than the standard plugin directory, point `ExecSt
 python3 -m pytest tests -q
 ```
 
-37 tests over the parsing, the failure classification, the freshness window and the lock, the sample
+41 tests over the parsing, the failure classification, the freshness window and the lock, the sample
 history (throttling, jumps, pruning), the pace fit (drain, flat, restarted windows, too little data),
-refill classification, the verdict's two directions, the watcher's transitions, the middle-click and
-provider helpers' toggle-and-seed, the doctor's output, and the
-widget's own contract: the bucket ids it builds are the ids `agy` sends, every string key it asks for
-exists, and the manifest's defaults match its schema. CI runs them on every push with
-`bash -n` and `py_compile` alongside.
+refill classification, the verdict's two directions, the watcher's transitions and its watermark, the
+card's helpers' toggle-and-seed, `--compact`, the doctor's output, `--version`, and the widget's own
+contract: the bucket ids it builds are the ids `agy` sends, every string key it asks for exists, and
+the manifest's defaults match its schema. CI runs them on every push with `bash -n` and `py_compile`
+alongside.
 
 ## Remove
 
@@ -193,6 +213,14 @@ No credentials are read, stored, or sent anywhere; `agy` does its own auth and t
 `~/.local/state/agy-quota`. The optional watcher is a unit you copy yourself (see `contrib/`).
 
 ## Version history
+
+- **1.4.0** — the card holds the controls: provider, window, reset time and label as buttons, written
+  as seeded overrides in `~/.local/state/agy-quota` so a click never outranks the setting; a
+  `lowWatermark` the bar's urgency and the watcher both follow; `Clock time` resets; `--compact` and
+  an `agyqc` alias for a status line; a provider that still resolves if `agy` renames its bucket ids;
+  `Log in` and `Copy diagnostics` when a reading breaks; and a quieter card — a sparkline only when
+  the series has a trend in it, one accent per card, the percentage as the answer with the reset as
+  its caption.
 
 - **1.3.0** — the verdict (runs out before the reset, on the card, in `--text`, and as one watcher
   ping), label modes, `--doctor` and `--version`, IPC flips for keybindings, urgency that follows the

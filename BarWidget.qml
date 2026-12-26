@@ -33,6 +33,12 @@ BarWidget {
   property bool failed: false
   property string failure: ""
   property string hint: ""
+  // The machine-readable reason ("signed-out", "offline", ...) decides which
+  // recovery the card offers.
+  property string failureReason: ""
+  property bool copied: false
+  // The card shows one page at a time: the quota, or the controls.
+  property bool settingsOpen: false
   // The last refill the reader watched happen, with whether it moved the
   // window's deadline (a new week) or left it alone (a banked reset).
   property var refill: null
@@ -83,14 +89,34 @@ BarWidget {
 
   // What the label's one number means. Percent is the default; the other two
   // answer "how long have I got" without opening the card.
+  readonly property string labelSetting: String(setting("label", "Percent") || "Percent")
+  property string labelOverride: ""
+  property string labelSeed: ""
   readonly property string labelMode: {
-    var raw = String(setting("label", "Percent") || "Percent").toLowerCase()
+    if (labelOverride !== "" && labelSeed === labelSetting) return labelOverride
+    var raw = labelSetting.toLowerCase()
     if (raw.indexOf("empty") === 0 || raw.indexOf("time") === 0) return "empty"
     if (raw.indexOf("reset") === 0 || raw.indexOf("count") === 0) return "reset"
     return "percent"
   }
   readonly property int hideAbove: Math.max(0, Math.min(100, Number(setting("hideAbove", 0))))
   readonly property bool activityRefresh: setting("refreshOnActivity", true) !== false
+  // Where "running low" starts. One number for the bar's urgency and the
+  // watcher's ping, so they cannot disagree.
+  // A reset can be read as "1d 18h" or as "Sat 00:34". Both are useful; the
+  // clock is what you plan around. The card's own controls write an override,
+  // seeded with the setting they were chosen against.
+  readonly property string resetSetting: String(setting("resetStyle", "Relative") || "Relative")
+  property string resetOverride: ""
+  property string resetSeed: ""
+  readonly property string resetStyle: {
+    if (resetOverride !== "" && resetSeed === resetSetting) return resetOverride
+    var raw = resetSetting.toLowerCase()
+    if (raw.indexOf("clock") === 0 || raw.indexOf("absolute") === 0 || raw.indexOf("time") === 0) return "clock"
+    return "relative"
+  }
+  readonly property int lowWatermark: Math.max(1, Math.min(99, Number(setting("lowWatermark", 20))))
+  readonly property real lowFraction: lowWatermark / 100
 
   // Every limit window in the record, flattened: the popup draws one line per
   // bucket and reads whichever one the bar is showing.
@@ -109,7 +135,7 @@ BarWidget {
           pace: bucket.pace || null,
           verdict: bucket.verdict || null,
           series: Array.isArray(bucket.series) ? bucket.series : [],
-          low: remaining >= 0 && remaining < 0.2
+          low: remaining >= 0 && remaining < root.lowFraction
         })
       }
     }
@@ -126,25 +152,68 @@ BarWidget {
     return null
   }
 
+  // The provider's group, found by name. This is the fallback for the day
+  // `agy` renames its bucket ids: the labels and group names survive that,
+  // the ids do not.
+  function findGroupByName() {
+    for (var g = 0; g < groups.length; g++) {
+      var name = String((groups[g] || {}).name || "").toLowerCase()
+      if (provider === "claude") {
+        if (name.indexOf("claude") >= 0 || name.indexOf("gpt") >= 0
+            || name.indexOf("3p") >= 0 || name.indexOf("third") >= 0) return groups[g]
+      } else if (name.indexOf("gemini") >= 0) {
+        return groups[g]
+      }
+    }
+    return null
+  }
+
+  // A bucket by id first, then by the group's name and its label. The second
+  // path only ever runs when the first one found nothing.
+  function providerBucket(kind) {
+    var byId = findBucket(providerPrefix + (kind === "fivehour" ? "5h" : "weekly"))
+    if (byId) return byId
+    var group = findGroupByName()
+    if (!group) return null
+    var buckets = group.buckets || []
+    for (var i = 0; i < buckets.length; i++) {
+      var label = String(buckets[i].label || "").toLowerCase()
+      var isFive = label.indexOf("5") >= 0 || label.indexOf("hour") >= 0
+      if (kind === "fivehour" ? isFive : !isFive) return buckets[i]
+    }
+    return buckets[0] || null
+  }
+
+  // True when the ids stopped matching and the name had to carry the search.
+  readonly property bool providerFallback: answered
+    && findBucket(providerPrefix + "weekly") === null && findGroupByName() !== null
+
   // The one meter the bar prints: the chosen provider, in the chosen window.
   // Weekly is the default because it is the one that runs out first; `lowest`
   // follows whichever of that provider's windows is tightest right now.
   readonly property var headline: {
     if (window === "lowest") return tightestBucket()
-    var wanted = providerPrefix + (window === "fivehour" ? "5h" : "weekly")
-    return findBucket(wanted) || findBucket(providerPrefix + "weekly") || findBucket(wanted)
+    return providerBucket(window) || providerBucket("weekly")
   }
 
   function tightestBucket() {
-    var best = null
-    for (var g = 0; g < groups.length; g++) {
-      var buckets = (groups[g] || {}).buckets || []
-      for (var b = 0; b < buckets.length; b++) {
-        if (String(buckets[b].id || "").indexOf(providerPrefix) !== 0) continue
-        var value = buckets[b].remaining
-        if (typeof value !== "number" || value < 0) continue
-        if (best === null || value < best.remaining) best = buckets[b]
+    var pool = []
+    var group = findBucket(providerPrefix + "weekly") === null ? findGroupByName() : null
+    if (group) {
+      pool = group.buckets || []
+    } else {
+      for (var g = 0; g < groups.length; g++) {
+        var buckets = (groups[g] || {}).buckets || []
+        for (var b = 0; b < buckets.length; b++) {
+          if (String(buckets[b].id || "").indexOf(providerPrefix) === 0) pool.push(buckets[b])
+        }
       }
+    }
+    var best = null
+    for (var i = 0; i < pool.length; i++) {
+      var value = pool[i].remaining
+      if (typeof value !== "number" || value < 0) continue
+      if (best === null || value < best.remaining) best = pool[i]
     }
     return best
   }
@@ -152,21 +221,39 @@ BarWidget {
   // Middle-click: the other window, same provider. The choice is written where
   // the widget can watch it, so it survives a restart without touching
   // shell.json — and it carries the setting it was made against.
-  function flipProvider() {
-    var target = provider === "claude" ? "gemini" : "claude"
-    var seed = providerSetting.replace(/[^A-Za-z0-9._\/-]/g, "") || "Gemini"
-    Commons.Util.execDetached(root.toggleHelper + " provider " + target + " " + seed)
+  // Two things a failed reading can actually use: getting signed back in, and
+  // a report worth pasting into an issue.
+  readonly property bool signedOut: failed && failureReason === "signed-out"
+
+  function logIn() {
+    Commons.Util.execDetached("omarchy-launch-terminal agy login")
   }
 
-  function flipWindow() {
-    var target = window === "weekly" ? "fivehour" : "weekly"
-    var seed = metricSetting.replace(/[^A-Za-z0-9._\/-]/g, "") || "Weekly"
-    Commons.Util.execDetached(root.toggleHelper + " window " + target + " " + seed)
+  function copyDiagnostics() {
+    diagnostics.running = true
   }
+
+  // A quoted argument, so a setting like "Clock time" arrives intact and still
+  // matches the value the override is compared against.
+  function shellQuote(value) {
+    return "'" + String(value === undefined || value === null ? "" : value).replace(/'/g, "'\\''") + "'"
+  }
+
+  function choose(kind, value, seed) {
+    Commons.Util.execDetached(shellQuote(root.toggleHelper) + " " + kind + " " + value + " " + shellQuote(seed))
+  }
+
+  function chooseProvider(value) { choose("provider", value, providerSetting) }
+  function chooseWindow(value) { choose("window", value, metricSetting) }
+  function chooseReset(value) { choose("reset", value, resetSetting) }
+  function chooseLabel(value) { choose("label", value, labelSetting) }
+
+  function flipProvider() { chooseProvider(provider === "claude" ? "gemini" : "claude") }
+  function flipWindow() { chooseWindow(window === "weekly" ? "fivehour" : "weekly") }
   // Urgent only for the meter the bar is actually showing. The old rule ("any
   // bucket under 20%") kept the icon lit by windows the label never mentions.
   readonly property bool low: headline !== null && typeof headline.remaining === "number"
-    && headline.remaining >= 0 && headline.remaining < 0.2
+    && headline.remaining >= 0 && headline.remaining < lowFraction
 
   // Drain rate and how long the meter lasts at it. Reading the raw number
   // tells you where you are; the rate tells you whether you will make it.
@@ -246,6 +333,14 @@ BarWidget {
     return strings.t("age.days").arg(Math.round(hours / 24))
   }
 
+  function resetText(resetsAt, now) {
+    if (!resetsAt) return ""
+    if (resetStyle !== "clock") return countdown(resetsAt, now)
+    var when = Date.parse(resetsAt)
+    if (isNaN(when)) return ""
+    return Qt.formatDateTime(new Date(when), "ddd HH:mm")
+  }
+
   function countdown(resetsAt, now) {
     if (!resetsAt) return ""
     var when = Date.parse(resetsAt)
@@ -269,7 +364,7 @@ BarWidget {
   readonly property string labelValue: {
     if (!headline) return strings.t("widget.unknown")
     if (labelMode === "reset") {
-      var left = countdown(String(headline.resetsAt || ""), nowMs)
+      var left = resetText(String(headline.resetsAt || ""), nowMs)
       if (left !== "") return left
     }
     if (labelMode === "empty" && headline.pace && typeof headline.pace.emptyInMs === "number"
@@ -325,6 +420,7 @@ BarWidget {
     groups = Array.isArray(parsed.groups) ? parsed.groups : []
     failed = !parsed.ok
     failure = String(parsed.error || "")
+    failureReason = String(parsed.reason || "")
     hint = String(parsed.hint || "")
     fetchedAtMs = Number(parsed.fetchedAt) || 0
     refill = parsed.refill || null
@@ -352,6 +448,21 @@ BarWidget {
   // The reader gives up on `agy` after 45s; this is the widget's own patience
   // with the wrapper, so a wedged shell or a killed process still frees the
   // timer instead of leaving the meter frozen on one reading.
+  Process {
+    id: diagnostics
+    command: ["bash", "-lc", '"' + root.helper + '" --doctor | wl-copy']
+    onExited: {
+      root.copied = true
+      copiedTimer.restart()
+    }
+  }
+
+  Timer {
+    id: copiedTimer
+    interval: 4000
+    onTriggered: root.copied = false
+  }
+
   Timer {
     id: watchdog
     interval: 70000
@@ -373,7 +484,10 @@ BarWidget {
 
   function togglePopup() {
     popupOpen = !popupOpen
-    if (popupOpen) refresh()
+    if (popupOpen) {
+      settingsOpen = false
+      refresh()
+    }
   }
 
   // A keybinding can open the same card the icon does, and ask for a fresh
@@ -384,6 +498,10 @@ BarWidget {
     function refresh(): void { root.refresh() }
     // The middle-click, and the provider switch, for a keybinding.
     function flipWindow(): void { root.flipWindow() }
+    function settings(): void {
+      root.popupOpen = true
+      root.settingsOpen = true
+    }
     function flipProvider(): void { root.flipProvider() }
   }
 
@@ -446,6 +564,51 @@ BarWidget {
     onLoadFailed: {
       root.providerOverride = ""
       root.providerSeed = ""
+    }
+  }
+
+  // The reset style and the label a control in the card picked, if any.
+  FileView {
+    id: resetFile
+    path: root.stateDir + "/reset.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var parsed = null
+      try {
+        parsed = JSON.parse(text())
+      } catch (error) {
+        parsed = null
+      }
+      root.resetOverride = parsed && typeof parsed.style === "string" ? parsed.style : ""
+      root.resetSeed = parsed && typeof parsed.seed === "string" ? parsed.seed : ""
+    }
+    onLoadFailed: {
+      root.resetOverride = ""
+      root.resetSeed = ""
+    }
+  }
+
+  FileView {
+    id: labelFile
+    path: root.stateDir + "/label.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var parsed = null
+      try {
+        parsed = JSON.parse(text())
+      } catch (error) {
+        parsed = null
+      }
+      root.labelOverride = parsed && typeof parsed.style === "string" ? parsed.style : ""
+      root.labelSeed = parsed && typeof parsed.seed === "string" ? parsed.seed : ""
+    }
+    onLoadFailed: {
+      root.labelOverride = ""
+      root.labelSeed = ""
     }
   }
 
@@ -546,7 +709,10 @@ BarWidget {
         return
       }
       root.popupOpen = !root.popupOpen
-      if (root.popupOpen) root.refresh(true)
+      if (root.popupOpen) {
+        root.settingsOpen = false
+        root.refresh(true)
+      }
     }
   }
 
@@ -577,6 +743,20 @@ BarWidget {
       return { low: floor, high: Math.max(Math.min(1, middle + half), floor + 0.06) }
     }
     readonly property real span: window.high - window.low
+    // The data's own range, before the display window pads it.
+    readonly property var extent: {
+      var low = 1
+      var high = 0
+      for (var i = 0; i < points.length; i++) {
+        var value = Math.max(0, Math.min(1, Number(points[i][1]) || 0))
+        if (value < low) low = value
+        if (value > high) high = value
+      }
+      return { low: low, high: high }
+    }
+    // Fewer than four samples, or a flat series, says nothing: an even row of
+    // ticks, or a barcode at 100%, is decoration rather than data.
+    readonly property bool meaningful: points.length >= 4 && (extent.high - extent.low) >= 0.02
 
     Repeater {
       model: spark.points
@@ -624,11 +804,24 @@ BarWidget {
       // that difference is a new week versus a banked (or holiday) reset.
       Text {
         textFormat: Text.PlainText
-        visible: root.refillNote !== ""
+        visible: root.refillNote !== "" && !root.settingsOpen
         width: parent.width
         wrapMode: Text.WordWrap
         text: root.refillNote
         color: Commons.Color.accent
+        opacity: 0.7
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        visible: root.providerFallback
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: strings.t("popup.fallback")
+        color: Commons.Color.popups.text
+        opacity: 0.45
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
@@ -639,14 +832,15 @@ BarWidget {
         delegate: Column {
           id: row
           required property var modelData
-          readonly property string resetText: root.countdown(modelData.resetsAt, root.nowMs)
+          visible: !root.settingsOpen
+          readonly property string resetText: root.resetText(modelData.resetsAt, root.nowMs)
           readonly property real fill: Math.max(0, Math.min(1, modelData.remaining < 0 ? 0 : modelData.remaining))
           width: column.width
           spacing: Style.space(4)
 
           Item {
             width: row.width
-            height: figure.implicitHeight
+            height: figureRow.implicitHeight
 
             Text {
               id: rowName
@@ -657,22 +851,41 @@ BarWidget {
               font.family: Style.font.family
               font.pixelSize: Style.font.body
               anchors.left: parent.left
-              anchors.right: figure.left
+              anchors.right: figureRow.left
               anchors.rightMargin: Style.space(10)
               anchors.verticalCenter: parent.verticalCenter
               elide: Text.ElideRight
             }
 
-            Text {
-              id: figure
-              textFormat: Text.PlainText
-              text: root.percentOf(row.modelData.remaining) + (row.resetText ? "   " + row.resetText : "")
-              color: row.modelData.low ? Commons.Color.urgent : Commons.Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.body
-              font.bold: true
+            Row {
+              id: figureRow
+              spacing: Style.space(8)
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
+
+              // The number answers "how much is left"; the reset is the
+              // footnote, so it is a size smaller and dimmer.
+              Text {
+                id: figure
+                textFormat: Text.PlainText
+                text: root.percentOf(row.modelData.remaining)
+                color: row.modelData.low ? Commons.Color.urgent : Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: true
+              }
+
+              Text {
+                id: resetLabel
+                textFormat: Text.PlainText
+                text: row.resetText
+                visible: text !== ""
+                color: Commons.Color.popups.text
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
             }
           }
 
@@ -697,7 +910,7 @@ BarWidget {
           Item {
             width: row.width
             height: visible ? Math.max(paceLabel.implicitHeight, spark.implicitHeight) : 0
-            visible: paceLabel.text !== "" || spark.points.length > 1
+            visible: paceLabel.text !== "" || spark.meaningful
 
             Text {
               id: paceLabel
@@ -705,7 +918,7 @@ BarWidget {
               text: root.rowNote(row.modelData.pace, row.modelData.remaining, row.modelData.verdict)
               color: row.modelData.verdict && row.modelData.verdict.kind === "short"
                 ? Commons.Color.urgent : Commons.Color.popups.text
-              opacity: row.modelData.verdict && row.modelData.verdict.kind === "short" ? 1 : 0.55
+              opacity: row.modelData.verdict && row.modelData.verdict.kind === "short" ? 1 : 0.62
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               anchors.left: parent.left
@@ -719,7 +932,8 @@ BarWidget {
               id: spark
               points: row.modelData.series || []
               tone: row.modelData.low ? Commons.Color.urgent : Commons.Color.accent
-              width: Style.space(72)
+              visible: meaningful
+              width: meaningful ? Style.space(72) : 0
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
             }
@@ -729,7 +943,7 @@ BarWidget {
 
       Text {
         textFormat: Text.PlainText
-        visible: root.rows.length === 0
+        visible: root.rows.length === 0 && !root.settingsOpen
         width: parent.width
         wrapMode: Text.WordWrap
         text: strings.t("popup.loading")
@@ -743,44 +957,225 @@ BarWidget {
         textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
+        visible: !root.settingsOpen
         text: root.failed
           ? (strings.t("popup.stale") + (root.hint ? "\n" + root.hint : ""))
           : strings.t("popup.updated").arg(root.age(root.fetchedAtMs, root.nowMs))
         color: root.failed ? Commons.Color.urgent : Commons.Color.popups.text
-        opacity: root.failed ? 1 : 0.55
+        opacity: root.failed ? 1 : 0.6
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
 
+      // The controls live here rather than in a dialog, because this is where
+      // you notice you want a different one. Each choice writes a small
+      // override under ~/.local/state/agy-quota that the widget watches, so it
+      // takes effect at once and survives a restart.
+      Column {
+        id: settingsPage
+        width: parent.width
+        visible: root.settingsOpen
+        spacing: Style.space(8)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("panel.provider")
+          color: Commons.Color.popups.text
+          opacity: 0.55
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          spacing: Style.space(6)
+
+          Button {
+            text: "Gemini"
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.provider === "gemini"
+            onClicked: root.chooseProvider("gemini")
+          }
+
+          Button {
+            text: "Claude/GPT"
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.provider === "claude"
+            onClicked: root.chooseProvider("claude")
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("panel.window")
+          color: Commons.Color.popups.text
+          opacity: 0.55
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          spacing: Style.space(6)
+
+          Button {
+            text: strings.t("panel.week")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.window === "weekly"
+            onClicked: root.chooseWindow("weekly")
+          }
+
+          Button {
+            text: strings.t("panel.fivehour")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.window === "fivehour"
+            onClicked: root.chooseWindow("fivehour")
+          }
+
+          Button {
+            text: strings.t("panel.tightest")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.window === "lowest"
+            onClicked: root.chooseWindow("lowest")
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("panel.reset")
+          color: Commons.Color.popups.text
+          opacity: 0.55
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          spacing: Style.space(6)
+
+          Button {
+            text: strings.t("panel.relative")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.resetStyle === "relative"
+            onClicked: root.chooseReset("relative")
+          }
+
+          Button {
+            text: strings.t("panel.clock")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.resetStyle === "clock"
+            onClicked: root.chooseReset("clock")
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("panel.label")
+          color: Commons.Color.popups.text
+          opacity: 0.55
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          spacing: Style.space(6)
+
+          Button {
+            text: strings.t("panel.percent")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.labelMode === "percent"
+            onClicked: root.chooseLabel("percent")
+          }
+
+          Button {
+            text: strings.t("panel.timeLeft")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.labelMode === "empty"
+            onClicked: root.chooseLabel("empty")
+          }
+
+          Button {
+            text: strings.t("panel.resetLabel")
+            fontSize: Style.font.caption
+            bordered: true
+            selected: root.labelMode === "reset"
+            onClicked: root.chooseLabel("reset")
+          }
+        }
+      }
+
+      // The hint explains the clicks; the buttons are what you press. Each
+      // gets its own line, so both stay on one line at caption size.
       Item {
         width: column.width
-        height: Math.max(hintLabel.implicitHeight, turnOff.implicitHeight)
+        height: hintLabel.visible
+          ? hintLabel.implicitHeight + Style.space(6) + actions.implicitHeight
+          : actions.implicitHeight
 
         Text {
           id: hintLabel
           textFormat: Text.PlainText
-          text: strings.t("popup.hint")
+          visible: !root.settingsOpen
+          text: root.copied ? strings.t("popup.copied") : strings.t("popup.hint")
           color: Commons.Color.popups.text
-          opacity: 0.45
+          opacity: 0.6
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
-          width: Math.max(1, parent.width - turnOff.width - Style.space(10))
-          wrapMode: Text.WordWrap
+          width: parent.width
+          elide: Text.ElideRight
           anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
+          anchors.top: parent.top
         }
 
-        // The same switch the keybinding flips, so the meter can be put away
-        // when no agent is being run.
-        Button {
-          id: turnOff
-          text: strings.t("popup.turnOff")
-          fontSize: Style.font.caption
+        Row {
+          id: actions
+          spacing: Style.space(6)
           anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          onClicked: {
-            root.popupOpen = false
-            Commons.Util.execDetached(root.toggleHelper + " off")
+          anchors.bottom: parent.bottom
+
+          // The quota page and the controls, side by side in the same card.
+          Button {
+            text: root.settingsOpen ? strings.t("panel.done") : strings.t("panel.open")
+            fontSize: Style.font.caption
+            onClicked: root.settingsOpen = !root.settingsOpen
+          }
+
+          // Signed out is the one failure the card can fix: run the login in a
+          // terminal, where the browser hand-off can actually happen.
+          Button {
+            visible: root.signedOut
+            text: strings.t("popup.logIn")
+            fontSize: Style.font.caption
+            onClicked: {
+              root.popupOpen = false
+              root.logIn()
+            }
+          }
+
+          // Anything that broke is worth a paste-ready report.
+          Button {
+            visible: root.failed
+            text: strings.t("popup.diagnostics")
+            fontSize: Style.font.caption
+            onClicked: root.copyDiagnostics()
+          }
+
+          // The same switch the keybinding flips, so the meter can be put away
+          // when no agent is being run.
+          Button {
+            id: turnOff
+            text: strings.t("popup.turnOff")
+            fontSize: Style.font.caption
+            onClicked: {
+              root.popupOpen = false
+              Commons.Util.execDetached(root.toggleHelper + " off")
+            }
           }
         }
       }
